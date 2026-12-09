@@ -326,9 +326,10 @@ def poly_bad(audio, sr_, rel, text, R, fresh=False):
     if fresh:
         # 照同音字写法配的（fresh）：换过的字读音由写法保证，判不过是识别模型对这个词的偏差，不再拦（没换的字照样判）。
         # 原来只在试满以后当退路收它：E09 成片「练习题要多好几倍」换成「药」以后，30 条里「药」都判成像 yao4、可是不够清楚
-        # （+0.3～+2.8，参照 +6.1），照样拦下，重配时不收退路，整句卡住
+        # （+0.3～+2.8，参照 +6.1），照样拦下，重配时不收退路，整句卡住。
+        # 明显念错的（voice.clearly_wrong，e07-fur「长到」−11.5 那条线）照样拦：同音字也可能被念成别的音，放过去就进缓存、以后不再判（PR #104 审查）
         said = SUBST.get(text, text)
-        bad = [r for r in bad if not (r.get("say") and r.get("pos") is not None and said[r["pos"]] == r["say"])]
+        bad = [r for r in bad if not (r.get("say") and r.get("pos") is not None and said[r["pos"]] == r["say"] and not clearly_wrong(r))]
     return bad
 
 

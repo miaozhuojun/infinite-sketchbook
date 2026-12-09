@@ -359,6 +359,22 @@ def flow_cost(p, prev, flow, base_rate, tone_rate=None):
     return float(c)
 
 
+def rate_cost(p, prev, rate):
+    """挑候选时的语速分（越小越好）：离这个声音的目标语速多远，和上一句选定那条差多少。rate 是 voice.json 的 rate，
+    写了 pickWeight 才算。离目标超过 takeTol 的候选前面已经拒掉了；原来过关的候选在语速上一视同仁，挑哪条全看语气分和音色，
+    相邻两句一句 3.5 一句 4.5 也算都过（样片快配不挑，各句 2.8–5.4 字/秒、相邻差 20% 以上 26 处，用户：「突然很快很赶，突然又很慢很拖」）。
+    - 离目标：(偏差 / pickScale)²，偏差 5% 记 1 分；
+    - 和上一句：相差超过 jumpTol 的部分同样按 pickScale 记分（上一句是别人说的，prev 为空，不比）"""
+    w = (rate or {}).get("pickWeight", 0)
+    if not (w and rate.get("target") and p.get("artRate")):
+        return 0.0
+    s = rate.get("pickScale", 0.05)
+    c = ((p["artRate"] / rate["target"] - 1) / s) ** 2
+    if prev and prev.get("artRate"):
+        c += (max(0.0, abs(p["artRate"] / prev["artRate"] - 1) - rate.get("jumpTol", 0.06)) / s) ** 2
+    return float(w * c)
+
+
 def tone_cost(p, target, base_f0, base_rate):
     """离语气目标多远（越小越好）：音区偏移（半音）、起伏下限、语速比例、句末上扬/下降"""
     c = 0.0

@@ -25,7 +25,7 @@ import numpy as np
 import soundfile as sf
 from mlx_audio.stt import load as load_stt
 from mlx_audio.tts.utils import load_model
-from voice import clearly_wrong, tail_burst, trim_tail, phrasing, stray_text, stray_excess, read_numbers, said_text, pitch_breaks, hard_edges, soften_edges, art_rate, line_defects, load_voice, similarity, pitch_drops, weak_chars, voiced_flatness, embedding, echo_ms, pause_points, prosody, tone_cost, flow_cost, active_level_db, spectral_match, ltas
+from voice import clearly_wrong, tail_burst, trim_tail, phrasing, stray_text, stray_excess, read_numbers, said_text, pitch_breaks, hard_edges, soften_edges, art_rate, line_defects, load_voice, similarity, pitch_drops, weak_chars, voiced_flatness, embedding, echo_ms, pause_points, prosody, tone_cost, flow_cost, rate_cost, active_level_db, spectral_match, ltas
 
 ap = argparse.ArgumentParser()
 ap.add_argument("text")
@@ -90,6 +90,8 @@ BASE_F0, BASE_RATE = PACK.get("baseF0", 0), PACK.get("baseRate", 0)
 FLOW = voice.get("flow") if CANDS > 1 else None
 # 缓存键按精配的参数算（--fast 下面会把这几项关掉，键不能跟着变，不然找不到精配过的句子）
 KEY_CANDS, KEY_ECHO, KEY_FLOW = CANDS, MAX_ECHO, FLOW
+# 按语速挑候选（voice.py 的 rate_cost）也进缓存键：挑法变了，旧缓存里按旧挑法选的那条不再算数
+KEY_RATE = {k: RATE[k] for k in ("target", "pickWeight", "pickScale", "jumpTol") if k in RATE} if RATE.get("pickWeight") and CANDS > 1 else None
 FAST = args.fast
 if FAST:  # 样片：只留念对、对齐、时长合理、没有掉音这几项，音质的关卡都不查
     FLOOR = GEN_FLOOR = GEN_BAK = MAX_FLAT = MAX_ECHO = 0
@@ -564,7 +566,9 @@ def synth_sentence(text, seed0, R, strict=False, tone=None, again=False, last=Tr
             POLY_OK.add((text, seed))
         e = embedding(spk, audio, sr)
         # 配了语速目标时，连贯打分不再拿声音包的基准语速比（量法不同：声音包按「首字到末字」量，逗号停顿算进去，每句都显得慢，候选就偏向快的那条）
-        score = tone_cost(pr, target, BASE_F0, BASE_RATE) + 300 * (1 - float(e @ PACK_EMB)) + flow_cost(pr, PREV, FLOW, None if RATE.get("target") else BASE_RATE, target.get("rate"))
+        # 语速（voice.py 的 rate_cost）：过关的候选里挑离目标语速近、和上一句差得少的；太短的句子量不准，不比
+        score = tone_cost(pr, target, BASE_F0, BASE_RATE) + 300 * (1 - float(e @ PACK_EMB)) + flow_cost(pr, PREV, FLOW, None if RATE.get("target") else BASE_RATE, target.get("rate")) \
+            + (rate_cost(pr, PREV if FLOW else None, RATE) if len(re.sub(PUNCT, "", text)) >= RATE_MIN else 0.0)
         pr["missed"] = len(missed)  # 逗号处一口气念过去的个数：挑候选时先比它，再比语气分（该断的地方要断）
         cands.append((score, (audio, sr, seed, note, rel, bk), pr))
         if text in WATCH:
@@ -722,7 +726,8 @@ seed_of = lambda sent: args.seed + reseed.get(sent.strip(), 0) * args.max_tries 
 # 候选 1 条时缓存键和原来一样（老缓存照用）；多条时还要看语气、语气目标和声音包的基准，任何一样变了都重挑
 cache_key = lambda sent, fast=None: hashlib.sha1(json.dumps([sent, ref_for(sent)["sig"], ref_for(sent)["text"], TTS_MODEL, args.temperature, seed_of(sent), args.max_tries]
                                                  + ([KEY_CANDS, tone_of(sent), TONES.get(tone_of(sent), {}), BASE_F0, BASE_RATE, KEY_ECHO] if KEY_CANDS > 1 else [])
-                                                 + ([KEY_FLOW] if KEY_FLOW else []) + (["fast"] if (FAST if fast is None else fast) else []), ensure_ascii=False).encode()).hexdigest()  # 加了连贯打分以后旧缓存不再算数
+                                                 + ([KEY_FLOW] if KEY_FLOW else []) + ([KEY_RATE] if KEY_RATE and not (FAST if fast is None else fast) else [])
+                                                 + (["fast"] if (FAST if fast is None else fast) else []), ensure_ascii=False).encode()).hexdigest()  # 加了连贯打分以后旧缓存不再算数
 stray = [t for t in mood_of if t not in {x.strip() for x in sents}]
 if stray:
     raise SystemExit("--mood 里这些不是旁白稿里的一整句：" + "；".join(stray))

@@ -508,9 +508,20 @@ for spk in speakers:
     off = [(k, r, sp) for k, r, sp in rates if abs(r / RATE["target"] - 1) > RATE.get("maxDev", 0.10)]
     for k, r, sp in off:
         revoice_k.add(k)  # 已经知道是哪一句，直接记句号（按时刻反查时，相邻两句范围重叠会落到前一句）
+    # 相邻两句忽快忽慢（rate.maxJump，写了才查）：每句都在 maxDev 里，一句 −12%、下一句 +12% 也差了四分之一。
+    # E02 v5 用户听出「突然加快」，E09 样片 v3 又是「突然很快很赶，突然又很慢很拖」（相邻差 20% 以上 26 处），第二次了，做成关卡。
+    # 中间只隔着一两个字的短句（量不出语速，不在 rates 里）也算相邻，隔着别人的话（对话换人）不算；两句里离目标远的那句重配
+    jumps = []
+    if RATE.get("maxJump"):
+        for (k1, r1, s1), (k2, r2, s2) in zip(rates, rates[1:]):
+            if k2 - k1 <= 2 and all(mine(spk, j) for j in range(k1, k2 + 1)) and abs(r2 / r1 - 1) > RATE["maxJump"]:
+                far = k1 if abs(r1 / RATE["target"] - 1) > abs(r2 / RATE["target"] - 1) else k2
+                jumps.append((s1, r1, s2, r2)); revoice_k.add(far)
     rs = [r for _, r, _ in rates]
-    check("语速一致" + who(spk), not off, (f"{len(off)} 句离 {RATE['target']} 字/秒超过 {RATE.get('maxDev', 0.10):.0%}：" + "；".join(f"「{sp['text'][:10]}」{r:.2f}" for _, r, sp in off[:6]) + "；")
-          * bool(off) + f"全片每句 {min(rs):.2f}–{max(rs):.2f} 字/秒，波动 {np.std(rs) / np.mean(rs):.2f}")
+    check("语速一致" + who(spk), not off and not jumps, (f"{len(off)} 句离 {RATE['target']} 字/秒超过 {RATE.get('maxDev', 0.10):.0%}：" + "；".join(f"「{sp['text'][:10]}」{r:.2f}" for _, r, sp in off[:6]) + "；")
+          * bool(off) + (f"{len(jumps)} 处相邻两句差超过 {RATE.get('maxJump', 0):.0%}：" + "；".join(f"「{a['text'][:8]}」{ra:.2f} →「{b['text'][:8]}」{rb:.2f}" for a, ra, b, rb in jumps[:6]) + "（重配离目标远的那句）；")
+          * bool(jumps) + f"全片每句 {min(rs):.2f}–{max(rs):.2f} 字/秒，波动 {np.std(rs) / np.mean(rs):.2f}"
+          + (f"，相邻差最大 {max(abs(b / a - 1) for (_, a, _), (_, b, _) in zip(rates, rates[1:])):.0%}" if len(rates) > 1 else ""))
 
 # 0l2. 句尾没有响声：每句最后一个字说完以后、下一句开口之前，没有一段比这句说话的中位响度还高 4dB 的声音（voice.py 的 tail_burst）。
 #      用户听 E07 成片 v2、v3：7:04「咳嗽声」是爸爸一句话说完以后的一下响声，别的检查都不看字说完以后的那一段；配音生成时已经剪或换种子，这里在源配音上再查一遍

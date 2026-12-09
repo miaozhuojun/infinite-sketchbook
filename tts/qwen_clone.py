@@ -15,6 +15,8 @@ import os
 import re
 import sys
 import time
+from collections import defaultdict
+from contextlib import contextmanager
 
 # 按行刷新：输出接到管道或文件时（流水线把它边跑边写进 tts/out/<id>.<说话人>.voice.log），Python 默认攒满 8KB 才写一次，
 # tail 着看半天没动静，「卡句」那一行也要等好几分钟才出来
@@ -79,6 +81,11 @@ NO_BREAKS = voice.get("takeNoBreaks", False)
 RATE = voice.get("rate") or {}
 # 一两个字的句子（对话里的「哦。」「对！」）量不出语速：只有一个字，拖长一点就差一倍，语速的筛选和检查都跳过它
 RATE_MIN = RATE.get("minChars", 3)
+# 退路（试满了挑语速最接近的一条）只收离目标不超过 maxDev 的：maxDev 不比 takeTol 大，退路一条也收不了，语速差一点的句子就试满几十个种子卡住
+# （2026-12-09 E09 成片：maxDev 跟着改成和 takeTol 一样的 0.12，4 句各试 30 个种子没配出来，白等 40 分钟）
+if RATE.get("target") and RATE.get("maxDev", 0.10) <= RATE.get("takeTol", 0.08):
+    raise SystemExit(f"voice.json 的 rate.maxDev（{RATE.get('maxDev', 0.10)}）要比 takeTol（{RATE.get('takeTol', 0.08)}）大：不然语速退路一条也收不了，"
+                     "差一点的句子会试满种子卡住，跑完才报（开头就停，省得白跑）")
 # 回声：停顿处衰减 20dB 的时间（毫秒）高于 takeMaxEcho 就换种子（参考音录在有回声的房间时，每句学到的回声多少不一）
 MAX_ECHO = voice.get("takeMaxEcho", 0)
 # 每句候选几条、按语气挑（VOICE_PIPELINE.md 第三步）；--tone「句子=语气」覆盖自动判断（问句→好奇、感叹→兴奋、其余→认真讲）
@@ -277,7 +284,8 @@ def poly_bad(audio, sr_, rel, text, R, fresh=False):
     样片快配轻查（用户 2026-11-26 看 e07-fur 样片：「有明显的多音字读错了」，选了「样片也查」；原来 11-21 定样片不查）：
     不配参照（配参照要多合成一段，慢），只拦按同音字写法判得出、明显念错的（margin ≤ −LIGHT_MARGIN）；
     拦下就记下这一句的同音字写法（SUBST），下一条候选照该念的读音配，照换过的写法配出来的（fresh：SAID_SUBST 里记着的）不再判
-    （同音字念的就是该念的音，再判只会被识别偏差卡住）；缓存里的、整段切出来的照样判（PR #99 审查：那些不一定是按换过的写法配的）"""
+    （同音字念的就是该念的音，再判只会被识别偏差卡住）；缓存里的、整段切出来的照样判（PR #99 审查：那些不一定是按换过的写法配的）。
+    精配也一样：fresh 的候选，换成同音字的那几个字不再拦，没换的字照样判"""
     if REVIEWED is None or not PGM.targets(text):
         return []
     if FAST:
@@ -314,7 +322,15 @@ def poly_bad(audio, sr_, rel, text, R, fresh=False):
             if (text, r["ctx"]) not in POLY_UNJUDGED:
                 POLY_UNJUDGED.add((text, r["ctx"]))
                 POLY_LOG.append({"kind": "判不了（参照分不开）、单听确认", "text": text, "ctx": r["ctx"], "py": r["py"]})
-    return [r for r in res if r["reviewed"] and not r["ok"]]
+    bad = [r for r in res if r["reviewed"] and not r["ok"]]
+    if fresh:
+        # 照同音字写法配的（fresh）：换过的字读音由写法保证，判不过是识别模型对这个词的偏差，不再拦（没换的字照样判）。
+        # 原来只在试满以后当退路收它：E09 成片「练习题要多好几倍」换成「药」以后，30 条里「药」都判成像 yao4、可是不够清楚
+        # （+0.3～+2.8，参照 +6.1），照样拦下，重配时不收退路，整句卡住。
+        # 明显念错的（voice.clearly_wrong，e07-fur「长到」−11.5 那条线）照样拦：同音字也可能被念成别的音，放过去就进缓存、以后不再判（PR #104 审查）
+        said = SUBST.get(text, text)
+        bad = [r for r in bad if not (r.get("say") and r.get("pos") is not None and said[r["pos"]] == r["say"] and not clearly_wrong(r))]
+    return bad
 
 
 def poly_say(text, bad):
@@ -411,13 +427,28 @@ def note_misheard(sent):
     print(f"  记进 misheard.json：「{sent.strip()}」回转识别 {n} 次听成「{heard}」，写稿自查以后提醒含「{'」「'.join(risky)}」的句子")
 
 
-def synth_sentence(text, seed0, R, strict=False, tone=None, again=False, last=True):
+# 配音各步耗时（2026-12-09 E09 成片主讲配音 2 小时 40 分，查慢在哪）：每次生成、识别、对齐、多音字、别的关卡各花多少，跑完打一行
+STAGE_T, STAGE_N = defaultdict(float), defaultdict(int)
+
+
+@contextmanager
+def timed(name):
+    t_ = time.time()
+    try:
+        yield
+    finally:
+        STAGE_T[name] += time.time() - t_; STAGE_N[name] += 1
+
+
+def synth_sentence(text, seed0, R, strict=False, tone=None, again=False, last=True, fit=None, want=None, tries=None):
     """生成一句：一个个种子试，硬关卡（时长、回转拼音、掉音、掉嗓子、对齐、沙沙声、回声、多音字）都过的留作候选，
     凑够 CANDS 条（或试满 max_tries 次）后，按语气目标和音色接近度打分挑一条（VOICE_PIPELINE.md 第三步）。
     strict：重配已有的一句时（吞字、音色一致），只收全部关卡都过的候选，不退而求其次——
     E01 v17 音色一致重配收了一条沙沙声 0.116 的「这就叫机器学习。」，下次跑缓存检查又把它扔掉重配，每次多花三分钟。
     again：退路都没判过多音字、换成同音字以后再试的那一轮（只再试一轮）。
-    last：make_take 后面还有没有下一轮种子（有下一轮时，退路都没判过多音字就交给下一轮照同音字写法配，不在这里另起一轮：种子会和下一轮撞上）"""
+    last：make_take 后面还有没有下一轮种子（有下一轮时，退路都没判过多音字就交给下一轮照同音字写法配，不在这里另起一轮：种子会和下一轮撞上）
+    fit、want、tries：两三句一起配时用（chunk.candidates、chunk.maxTries）。fit(候选) 是「切开以后每一句都过得了逐句验收」；
+    凑够 want 条、其中有一条 fit 就停（一条都不 fit 就接着凑到 CANDS 条），挑的时候 fit 的在前；tries 是这一段最多试几个种子"""
     ref = said_text(text)  # 先换念法再去标点，见 voice.py 的 said_text
     tmp = args.out + ".sent.wav"
     # 退路：试满都没有全部关卡都过的候选时，从只差一项的候选里挑。每样都留下全部候选（按好坏排），不只留最好的一条：
@@ -460,8 +491,9 @@ def synth_sentence(text, seed0, R, strict=False, tone=None, again=False, last=Tr
             elif len(POLY_BAD[text]) == POLY_TRIES:
                 print(f"    多音字念错 {POLY_TRIES} 次，没有同音字可换（" + "、".join(r["ctx"] for r in pb) + "），接着换种子")
 
-    for attempt in range(args.max_tries):
-        if len(cands) >= CANDS:
+    mode = "整段" if fit is not None else "逐句"
+    for attempt in range(tries or args.max_tries):
+        if len(cands) >= CANDS or want and len(cands) >= want and any(q[2].get("fit", True) for q in cands):
             break
         seed = seed0 + attempt
         mx.random.seed(seed)
@@ -472,7 +504,8 @@ def synth_sentence(text, seed0, R, strict=False, tone=None, again=False, last=Tr
         said = SUBST.get(text, text)
         if said != text:
             SAID_SUBST.add((text, seed))  # 这条是照同音字的写法配的（念的就是该念的音）
-        chunks = list(tts.generate(text=said, ref_audio=R["path"], ref_text=R["text"], lang_code="chinese", temperature=args.temperature, max_tokens=cap))
+        with timed("生成" + mode):
+            chunks = list(tts.generate(text=said, ref_audio=R["path"], ref_text=R["text"], lang_code="chinese", temperature=args.temperature, max_tokens=cap))
         audio = np.concatenate([np.array(c.audio) for c in chunks]).astype(np.float32)
         sr = chunks[0].sample_rate
         dur = len(audio) / sr
@@ -488,7 +521,8 @@ def synth_sentence(text, seed0, R, strict=False, tone=None, again=False, last=Tr
                 reject(text, seed, "语速不对", f"：粗估语速 {est:.2f} 字/秒，离 {RATE['target']} 太远，不识别了，换种子重来")
                 continue
         sf.write(tmp, audio, sr)
-        hyp = asr_text(tmp)
+        with timed("回转识别"):
+            hyp = asr_text(tmp)
         c, dz = cer(syl(ref), hsyl(hyp)), dropouts(audio, sr)
         drops = pitch_drops(audio, sr, GEN_FLOOR) if FLOOR else []
         if drops:
@@ -516,7 +550,8 @@ def synth_sentence(text, seed0, R, strict=False, tone=None, again=False, last=Tr
             reject(text, seed, "回转识别没对上" if c > 0 else "掉音", f" 未通过（拼音错误率 {c:.3f}，掉音 {dz}）：{hyp}")
             continue
         audio = soften_edges(trim_edges(audio, sr), sr)
-        rel = align(audio, sr, text)
+        with timed("对齐"):
+            rel = align(audio, sr, text)
         if squashed(rel):
             reject(text, seed, "吞字或对不上", f"：对齐时「{'」「'.join(squashed(rel))}」不到 50ms（吞字或对不上），换种子重来")
             continue
@@ -559,7 +594,9 @@ def synth_sentence(text, seed0, R, strict=False, tone=None, again=False, last=Tr
             continue
         # 多音字（polyphone_guard.py）：核过读音的字念成了别的读音，换种子；同一个字念错满 POLY_TRIES 次，换成同音字再配。
         # 放在别的关卡后面（PR #85 审查）：被它拒掉的候选别的都过了，留作退路才干净，也省得给过不了别的关卡的候选打分
-        if (pb := poly_bad(audio, sr, rel, text, R, fresh=(text, seed) in SAID_SUBST)):
+        with timed("多音字"):
+            pb = poly_bad(audio, sr, rel, text, R, fresh=(text, seed) in SAID_SUBST)
+        if pb:
             poly_reject(seed, pb, (audio, sr, seed, note, rel, bk))
             continue
         if text not in POLY_SKIP:
@@ -570,17 +607,21 @@ def synth_sentence(text, seed0, R, strict=False, tone=None, again=False, last=Tr
         score = tone_cost(pr, target, BASE_F0, BASE_RATE) + 300 * (1 - float(e @ PACK_EMB)) + flow_cost(pr, PREV, FLOW, None if RATE.get("target") else BASE_RATE, target.get("rate")) \
             + (rate_cost(pr, PREV if FLOW else None, RATE) if len(re.sub(PUNCT, "", text)) >= RATE_MIN else 0.0)
         pr["missed"] = len(missed)  # 逗号处一口气念过去的个数：挑候选时先比它，再比语气分（该断的地方要断）
+        if fit is not None:
+            pr["fit"] = bool(fit((audio, sr, seed, note, rel)))
         cands.append((score, (audio, sr, seed, note, rel, bk), pr))
         if text in WATCH:
             WATCH[text]["passed"] = True  # 有一条过关了：再凑候选时没过的种子不算卡
     if cands:
-        cands.sort(key=lambda q: (q[2].get("missed", 0), q[0]))
+        cands.sort(key=lambda q: (not q[2].get("fit", True), q[2].get("missed", 0), q[0]))
         sc, pick, pr = cands[0]
         if len(cands) > 1:
-            print(f"    {len(cands)} 条候选按「{tone}」挑了种子 {pick[2]}（音区 {12 * np.log2(pr['f0'] / BASE_F0) if BASE_F0 and pr['f0'] else 0:+.1f} 半音、起伏 {pr['range']:.1f}、句末 {pr['end']:+.1f}）")
+            n_fit = sum(q[2].get("fit", False) for q in cands)
+            print(f"    {len(cands)} 条候选按「{tone}」挑了种子 {pick[2]}（音区 {12 * np.log2(pr['f0'] / BASE_F0) if BASE_F0 and pr['f0'] else 0:+.1f} 半音、起伏 {pr['range']:.1f}、句末 {pr['end']:+.1f}）"
+                  + (f"，{n_fit} 条切开后每句都过" if fit is not None else ""))
         return pick
     if strict:
-        raise SystemExit(f"「{text}」{args.max_tries} 次里没有全部关卡都过的候选")
+        raise SystemExit(f"「{text}」{tries or args.max_tries} 次里没有全部关卡都过的候选")
     # 退路也要过成片旁白检查会点名的几项（voice.py 的 line_defects：掉嗓子、破音、硬切、语速离目标不超过 maxDev），过不了宁可再试一轮种子：
     # 原来语速退路收下离目标差 12% 的一条（成片检查上限 10%），E03 定稿后一句句在渲染完的成片里被点名
     usable = lambda q: not line_defects(q[0], q[1], q[4], voice, GEN_FLOOR)
@@ -800,6 +841,16 @@ def chunk_cached(ck, text):
     return a_, s_, m_["seed"], "缓存", m_["words"]
 
 
+def chunk_fit(texts):
+    """fit：这一段切开以后每一句都过得了下面逐句验收的那几项（语速、硬切、掉嗓子这些成片旁白检查点名的，句尾响声）。
+    原来只按整段挑候选，切开后有一句语速差了就单独配（E09 成片 54 段里 19 句）；单独配的句子比整段切出来的慢（中位 3.4 对 3.9 字/秒），
+    语速关卡要试好多种子才过，一句平均 39 秒，接在整段切出来的句子旁边还一快一慢。现在挑整段候选时就先看切开以后每句过不过"""
+    def ok(c):
+        parts = split_chunk(c, texts)
+        return bool(parts) and all(FAST or not (tail_burst(q[0], q[1], q[4]) or line_defects(q[0], q[1], q[4], voice)) for q in parts)
+    return ok
+
+
 if CHUNK.get("maxSentences", 1) > 1:
     groups, cur = [], []
     clean_len = lambda t: len(re.sub(PUNCT, "", t))
@@ -834,7 +885,10 @@ if CHUNK.get("maxSentences", 1) > 1:
         if res is None:
             print(f"  {len(g)} 句一起配：{text}")
             try:
-                r = synth_sentence(text, seed_of(sents[g[0]]), ref_for(sents[g[0]]), strict=True, tone=tone_of(sents[g[0]]))
+                # chunk.candidates：一段凑够几条（有一条切开后每句都过）就停，chunk.maxTries：一段最多试几个种子。整段一次要 12 秒上下，
+                # 逐句一次 2.5 秒（E09 成片）：整段照逐句凑 4 条、试满 10 个，54 段用了 86 分钟，其中退回逐句的 16 段白试了 160 次
+                r = synth_sentence(text, seed_of(sents[g[0]]), ref_for(sents[g[0]]), strict=True, tone=tone_of(sents[g[0]]),
+                                   fit=chunk_fit([sents[k] for k in g]), want=CHUNK.get("candidates"), tries=CHUNK.get("maxTries"))
             except SystemExit:
                 print("    这一段一起配不过，退回逐句配")
                 open(ckey + ".fail", "w").write(text)
@@ -1260,6 +1314,8 @@ for w in words:
 if os.path.exists(args.out + ".sent.wav"):
     os.remove(args.out + ".sent.wav")
 print(f"  {len(sents)} 句里 {n_cached} 句用了缓存，{len(sents) - n_cached} 句新生成")
+if STAGE_N:
+    print("  配音各步耗时：" + "、".join(f"{k} {STAGE_T[k] / 60:.1f} 分（{STAGE_N[k]} 次，每次 {STAGE_T[k] / STAGE_N[k]:.1f} 秒）" for k in sorted(STAGE_T, key=lambda k: -STAGE_T[k])))
 sf.write(args.out + ".wav", full, sr)
 
 # 整段再回转核对一遍。分块识别：一次识别十分钟的音频，Qwen3-ASR 会整段漏掉（E03 v2：逐句都过，整段识别漏了中间约 90 秒，

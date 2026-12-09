@@ -233,7 +233,9 @@ def align(audio, sr, text):
     # 去了标点，「0和1，1和0」的「1，1」粘成一个词「11」，逐句回转按词换念法就成了「十一」，旁白检查回回点名、换种子也没用（E09 成片）。
     # 记下原文里两个数字之间隔着标点的位置，对出来的词在那里切开、按字数分时间。不在对齐器的输入里加空格：
     # 那样它会切开，可第二个「1」常常对成 0 毫秒，被当成吞字、换种子
-    cuts = {len(re.sub(PUNCT, "", text[:m.start()])) for m in re.finditer(rf"(?<=\d){PUNCT}+(?=\d)", text)}
+    # 只认分开念的标点（逗号、顿号、分号、空格）；小数点、连字符、冒号（3.14、2026-12、10:30）照旧连着，千分位「1,000」也不切
+    cuts = {len(re.sub(PUNCT, "", text[:m.start()])) for m in re.finditer(r"(?<=\d)[，、；,;\s]+(?=\d)", text)
+            if m.group() != "," or not re.match(r"\d{3}(?!\d)", text[m.end():])}
     if not cuts:
         return words
     out, pos = [], 0
@@ -1341,7 +1343,7 @@ if MIN_CONS:
         if meta.get("seed") != tk[2] or (i in tried and not meta.get("consChecked")):
             if meta.get("seed") != tk[2]:
                 sf.write(key + ".wav", tk[0], tk[1]); meta = {}
-            if i in pre and pre[i][0] is not tk[0]:
+            if i in pre and pre[i][0] is not tk[0] and (pre[i][2], pre[i][3]) != (tk[2], tk[3]):
                 # 留下的不是整段切出来的那条：以后用单独配的这条（同上，原来下次又从整段里切，consChecked 记在这一句上，整段那条却照用）
                 open(key + ".nochunk", "w").write("音色和整集不太像，单独重配")
             json.dump({**meta, "text": sents[i], "seed": tk[2], "note": tk[3], "words": tk[4], **({"consChecked": True} if i in tried else {})},

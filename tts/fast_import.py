@@ -27,8 +27,8 @@ def _patch(mod):
         return
     inner = getattr(inner, "__wrapped__", inner)  # 原来那层 lru_cache 只管本进程
     pkg = os.path.dirname(os.path.dirname(mod.__file__))
-    try:  # 装了别的版本，这两个文件一定被重写
-        stamp = f"{os.path.getmtime(os.path.join(pkg, '__init__.py'))}:{os.path.getmtime(mod.__file__)}"
+    try:  # 装了别的版本，这两个文件一定被重写；models/ 下增删了模型，这个目录的 mtime 会变
+        stamp = ":".join(str(os.path.getmtime(f)) for f in (os.path.join(pkg, "__init__.py"), mod.__file__, os.path.join(pkg, "models")))
     except OSError:
         return
 

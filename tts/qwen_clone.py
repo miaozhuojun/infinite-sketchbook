@@ -15,6 +15,7 @@ import os
 import re
 import sys
 import time
+_T0 = time.time()  # 各阶段耗时从这里算起（载模型也算进去）
 from collections import defaultdict
 from contextlib import contextmanager
 
@@ -22,6 +23,7 @@ from contextlib import contextmanager
 # tail 着看半天没动静，「卡句」那一行也要等好几分钟才出来
 sys.stdout.reconfigure(line_buffering=True)
 
+import fast_import  # noqa: F401  载 transformers 不再每个进程重扫 2800 个源文件（见 fast_import.py），要在 mlx_audio 之前
 import mlx.core as mx
 import numpy as np
 import soundfile as sf
@@ -225,8 +227,29 @@ def trim_edges(audio, sr, pad=0.08):
 
 def align(audio, sr, text):
     sf.write(args.out + ".sent.wav", audio, sr)
-    items = aligner.generate(audio=args.out + ".sent.wav", text=re.sub(PUNCT, "", text), language="Chinese")
-    return [{"text": it.text, "start": float(it.start_time), "end": float(it.end_time)} for it in items]
+    plain = re.sub(PUNCT, "", text)
+    items = aligner.generate(audio=args.out + ".sent.wav", text=plain, language="Chinese")
+    words = [{"text": it.text, "start": float(it.start_time), "end": float(it.end_time)} for it in items]
+    # 去了标点，「0和1，1和0」的「1，1」粘成一个词「11」，逐句回转按词换念法就成了「十一」，旁白检查回回点名、换种子也没用（E09 成片）。
+    # 记下原文里两个数字之间隔着标点的位置，对出来的词在那里切开、按字数分时间。不在对齐器的输入里加空格：
+    # 那样它会切开，可第二个「1」常常对成 0 毫秒，被当成吞字、换种子
+    # 只认分开念的标点（逗号、顿号、分号、空格）；小数点、连字符、冒号（3.14、2026-12、10:30）照旧连着，千分位「1,000」也不切
+    cuts = {len(re.sub(PUNCT, "", text[:m.start()])) for m in re.finditer(r"(?<=\d)[，、；,;\s]+(?=\d)", text)
+            if m.group() != "," or not re.match(r"\d{3}(?!\d)", text[m.end():])}
+    if not cuts:
+        return words
+    out, pos = [], 0
+    for w in words:
+        k = plain.find(w["text"], pos) if w["text"] else -1
+        inner = sorted(c - k for c in cuts if k >= 0 and k < c < k + len(w["text"]))
+        if k >= 0:
+            pos = k + len(w["text"])
+        if not inner:
+            out.append(w); continue
+        bounds, n, span = [0] + inner + [len(w["text"])], len(w["text"]), w["end"] - w["start"]
+        for a, b in zip(bounds, bounds[1:]):
+            out.append({"text": w["text"][a:b], "start": w["start"] + span * a / n, "end": w["start"] + span * b / n})
+    return out
 
 
 # 对齐出来不到 50ms 的单字：要么真吞了，要么对齐器没对上；两种都换种子（成片旁白检查的「没有吞字」靠这份逐字时间）
@@ -429,6 +452,13 @@ def note_misheard(sent):
 
 # 配音各步耗时（2026-12-09 E09 成片主讲配音 2 小时 40 分，查慢在哪）：每次生成、识别、对齐、多音字、别的关卡各花多少，跑完打一行
 STAGE_T, STAGE_N = defaultdict(float), defaultdict(int)
+# 各阶段耗时（2026-12-10：E09 句子全走缓存、主讲配音还要 12 分钟，上面几步加起来不到 2 分钟）：跑完打一行，慢在哪一段一眼看出来
+PHASES, _PH = [], [_T0]
+
+
+def phase(name):
+    now = time.time()
+    PHASES.append((name, now - _PH[0])); _PH[0] = now
 
 
 @contextmanager
@@ -851,6 +881,7 @@ def chunk_fit(texts):
     return ok
 
 
+phase("载模型、参考音和准备")
 if CHUNK.get("maxSentences", 1) > 1:
     groups, cur = [], []
     clean_len = lambda t: len(re.sub(PUNCT, "", t))
@@ -923,6 +954,7 @@ if CHUNK.get("maxSentences", 1) > 1:
             poly_mark(ckey + ".json")
         joined.update(k for k in g[:-1] if k in pre and k + 1 in pre)
 
+phase("两三句一起配（含查缓存）")
 for i, sent in enumerate(sents):
     t0 = time.time()
     if FLOW and sent.strip() in TURN:
@@ -1165,6 +1197,7 @@ def assemble():
 REVOICE_MAX = 3
 
 # 吞字要和成片旁白检查一个口径：拿整段所有字的响度中位数做参照（单句里看不出来），所以拼好后再查一遍，有字偏弱的句子换下一个种子重配
+phase("逐句配（含查缓存）")
 weak_tried = {}  # 句号 → 重配了几次、最后那一次：{"n"; "seed": 新那条的种子，没配出来是 None；"from"、"hyp"：那一次从 FAILS、HYPS 的第几条算起}
 while True:
     full, words, spans = assemble()
@@ -1202,9 +1235,13 @@ while True:
         key = os.path.join(CACHE, cache_key(sents[i]))
         sf.write(key + ".wav", audio, sr)
         json.dump({"text": sents[i], "seed": seed, "note": note, "words": rel, **({"bak": round(bk, 3)} if bk is not None else {})}, open(key + ".json", "w", encoding="utf-8"), ensure_ascii=False)
+        # 以后这一句用单独配的这条，不再从整段里切（和下面「拼好后按成片口径查」一样）。原来没写：整段切出来的句子字偏弱、单独重配好了，
+        # 下次跑又从整段里切、又偏弱、又重配，句子全走缓存也每次多花一两分钟（E09 成片两句，跑一次重配一次）
+        open(key + ".nochunk", "w").write("拼好后字偏弱，单独重配")
 # 拼好后在整段上按成片旁白检查的口径再查一遍（一段一起配的声音切开、对齐响度以后，个别卡在线上的会冒出来；E02 v4「定在5」破音），
 # 查出来的句子单独换种子重配，每句最多 REVOICE_MAX 次、配不出来的不再重配（见上面）——不用人去成片里找、手动换种子
 # 也查成片旁白检查要查的其余几项（掉嗓子用成片的下限、每句回声）：E02 v4 有一句生成时过了、拼好后掉嗓子 139Hz，一句回声 122ms
+phase("拼好后查字偏弱、重配")
 FINAL_ECHO = 0 if FAST else voice.get("maxEcho", 0)
 def assembled_defects(full, spans, words):
     bad = {}
@@ -1262,6 +1299,7 @@ if NO_BREAKS or FLOOR or FINAL_ECHO or RATE.get("target"):
 
 # 每句都是同一个人：按句生成时每句是单独采样的，音色会一句一句地飘，听着像几个人你一句我一句（用户听 E01 v15）。
 # 每句的说话人嵌入和整集的平均比，低于 takeMinConsistency 的句子换下一个种子重配，每句最多 REVOICE_MAX 次、配不出来的不再重配（见上面）；还不够就留最像的那条
+phase("拼好后按成片口径查、重配")
 MIN_CONS = 0 if FAST else voice.get("takeMinConsistency", 0)
 if MIN_CONS:
     embs = [None] * len(sents)
@@ -1305,10 +1343,14 @@ if MIN_CONS:
         if meta.get("seed") != tk[2] or (i in tried and not meta.get("consChecked")):
             if meta.get("seed") != tk[2]:
                 sf.write(key + ".wav", tk[0], tk[1]); meta = {}
+            if i in pre and pre[i][0] is not tk[0] and (pre[i][2], pre[i][3]) != (tk[2], tk[3]):
+                # 留下的不是整段切出来的那条：以后用单独配的这条（同上，原来下次又从整段里切，consChecked 记在这一句上，整段那条却照用）
+                open(key + ".nochunk", "w").write("音色和整集不太像，单独重配")
             json.dump({**meta, "text": sents[i], "seed": tk[2], "note": tk[3], "words": tk[4], **({"consChecked": True} if i in tried else {})},
                       open(key + ".json", "w", encoding="utf-8"), ensure_ascii=False)
     full, words, spans = assemble()
     print(f"  每句音色和整集平均的相似度（换回最像的之后，按换之前的整集平均估）：最低 {min(final):.3f}，中位 {np.median(final):.3f}")
+phase("每句音色和整集比、重配")
 for w in words:
     w.pop("sent")
 if os.path.exists(args.out + ".sent.wav"):
@@ -1362,10 +1404,12 @@ else:
     for kind, text_, ctx in dict.fromkeys((q["kind"], q["text"], str(q.get("ctx") or "")) for q in POLY_LOG if "单听" in q["kind"] or q["kind"].startswith("对不上逐字时间")):  # 同一句判了几条候选会记几次，报告里只写一行
         q = next(q for q in reversed(POLY_LOG) if (q["kind"], q["text"], str(q.get("ctx") or "")) == (kind, text_, ctx))
         print(f"[警告] 多音字{kind}：「{text_}」" + (f"（{'、'.join(q['ctx']) if isinstance(q.get('ctx'), list) else q['ctx']}）" if q.get("ctx") else ""))
+phase("写逐字时间和多音字清单")
 _ref_all = syl(said_text(args.text))
 c_all = cer(_ref_all, hsyl(asr_long(args.out + ".wav", spans)))
 # 整段只有一两百个音节时（爸爸一集十句上下），0.5% 不到一个音节，等于一个都不许差：E08 爸爸 126 个音节，整段识别把「同一道」听成「从一到」，
 # 逐句都过了还是整段失败，重跑也不会变。短的整段至少容一个音节
+phase("整段回转识别")
 C_ALL_MAX = max(0.005, 1.0 / max(1, len(_ref_all)) + 1e-9)
 json.dump({"source": f"qwen3-tts-1.7b-base clone 按句生成 gap={args.gap}s + qwen3-forcedaligner", "text": args.text, "ref_text": ref_text, "words": words, "sentences": spans},
           open(args.out + ".timing.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
@@ -1376,8 +1420,10 @@ elif c_all > C_ALL_MAX:
     raise SystemExit(f"整段回转拼音错误率 {c_all:.3f}（逐句都通过，但拼起来后识别有出入），需要人工检查")
 # 音色一致性：和真人录音质心比，防止参考音或模型改动让音色悄悄漂移
 sim = similarity(spk, full, sr, voice)
+phase("音色对真人录音")
 ok = sim >= voice["minSimilarity"] or FAST  # 样片只报数，不拦
 print(f"[{'通过' if ok else '失败'}] 音色一致性：与真人录音相似度 {sim:.3f}（下限 {voice['minSimilarity']}）")
 if not ok:
     raise SystemExit("音色和真人录音差得太多，可能参考音或模型被改动，需要人工处理")
+print("  配音各阶段耗时：" + "、".join(f"{n} {s / 60:.1f} 分" for n, s in PHASES if s >= 1) + f"；共 {(time.time() - _T0) / 60:.1f} 分")
 print(f"通过：{len(sents)} 句逐句与整段回转拼音错误率都为 0，无掉音；对齐 {len(words)} 项，全长 {len(full) / sr:.2f}s")

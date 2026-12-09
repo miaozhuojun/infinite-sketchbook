@@ -510,11 +510,11 @@ for spk in speakers:
         revoice_k.add(k)  # 已经知道是哪一句，直接记句号（按时刻反查时，相邻两句范围重叠会落到前一句）
     # 相邻两句忽快忽慢（rate.maxJump，写了才查）：每句都在 maxDev 里，一句 −12%、下一句 +12% 也差了四分之一。
     # E02 v5 用户听出「突然加快」，E09 样片 v3 又是「突然很快很赶，突然又很慢很拖」（相邻差 20% 以上 26 处），第二次了，做成关卡。
-    # 中间只隔着一两个字的短句（量不出语速，不在 rates 里）也算相邻；两句里离目标远的那句重配
+    # 中间只隔着一两个字的短句（量不出语速，不在 rates 里）也算相邻，隔着别人的话（对话换人）不算；两句里离目标远的那句重配
     jumps = []
     if RATE.get("maxJump"):
         for (k1, r1, s1), (k2, r2, s2) in zip(rates, rates[1:]):
-            if k2 - k1 <= 2 and abs(r2 / r1 - 1) > RATE["maxJump"]:
+            if k2 - k1 <= 2 and all(mine(spk, j) for j in range(k1, k2 + 1)) and abs(r2 / r1 - 1) > RATE["maxJump"]:
                 far = k1 if abs(r1 / RATE["target"] - 1) > abs(r2 / RATE["target"] - 1) else k2
                 jumps.append((s1, r1, s2, r2)); revoice_k.add(far)
     rs = [r for _, r, _ in rates]

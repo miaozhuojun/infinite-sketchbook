@@ -15,6 +15,7 @@ import re
 import sys
 from pathlib import Path
 
+import fast_import  # noqa: F401  载 transformers 不再每个进程重扫 2800 个源文件（见 fast_import.py），要在 mlx_audio 之前
 import numpy as np
 import soundfile as sf
 from mlx_audio.stt import load as load_stt
@@ -480,6 +481,19 @@ if LINE_HARD:
     check("逐句回转", not bad_l, line_detail)
     for b in bad_l:
         revoice_k.update(b["ks"])
+    # 每句听岔成了什么（「拧→零」），写进 <时间线>.lineasr.json 给流水线：同一句上一轮换过种子、这一轮又在同一处听岔，
+    # 再换种子也没用（这个声音念这个词就是像那个词，或者识别模型在这句上下文里就这么听），停下来报给人改写，不再白跑一轮（E09 成片：
+    # 「零票」听成「灯泡」、「拧法」听成「零法」各连着被点名两三轮，每轮重配加旁白检查二十多分钟）
+    _la = {}
+    for b in bad_l:
+        for k in b["ks"]:
+            if _S and k < len(_S):
+                _la.setdefault(_S[k]["text"], set()).update(b["dryDiff"] or b["mixDiff"])
+    la_path = Path(sys.argv[1]).with_suffix(".lineasr.json")
+    if _la:
+        la_path.write_text(json.dumps({s: sorted(d) for s, d in _la.items()}, ensure_ascii=False, indent=1))
+    elif la_path.exists():
+        la_path.unlink()
 else:
     print(f"[{'通过' if not bad_l else '建议'}] 逐句回转：{line_detail}" + ("（默认风格只给建议；私有配置 gates 里写 \"speech.lineAsr\": \"hard\" 就拦下、换种子重配）" if bad_l else ""))
 for b in bad_l:  # 上面一行只列前 8 段，这里每段一行

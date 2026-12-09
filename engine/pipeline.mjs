@@ -227,7 +227,7 @@ if (libOk && beatsOk && voiceOk && !SAMPLE) {
     const tl = `build/${beats.id}-${t}.timeline.json`, L = pre[t];
     if (!await mixLock(() => runAsync(`[${t}] 混音`, PY_QA, ['audio/mix.py', tl], {}, L))) return;
     if (noSpeech) return skip(`[${t}] 旁白检查`, noSpeech, L);
-    fs.rmSync(`build/${beats.id}-${t}.timeline.revoice.json`, { force: true }); // 旁白检查中途崩了不会写也不会删它，别拿上一轮的点名去重配
+    for (const ext of ['revoice', 'lineasr']) fs.rmSync(`build/${beats.id}-${t}.timeline.${ext}.json`, { force: true }); // 旁白检查中途崩了不会写也不会删它，别拿上一轮的点名去重配
     if (!await speechLock(() => runAsync(`[${t}] 旁白检查`, PY_MLX, ['speech_check.py', path.resolve(tl), path.resolve('.')], { cwd: '../tts' }, L))) speechFailed.push(t);
   }));
   for (const t of compiled) stages.push(...pre[t]);
@@ -236,7 +236,28 @@ if (libOk && beatsOk && voiceOk && !SAMPLE) {
   // 重新编译、混音、再查，最多两轮，都在渲染之前。配音按句缓存，只有点名的句子重配；配音那边拼好后已经查过一遍，
   // 成片旁白（重采样、插停顿、片段淡入淡出）上偶尔还会查出来（E02 v5）
   const revoice = [...new Set(speechFailed.flatMap((t) => { const f = `build/${beats.id}-${t}.timeline.revoice.json`; return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : []; }))];
-  if (revoice.length && round < 2 && PY_MLX) {
+  // 逐句回转换种子也改不了的句子：上一回换种子重配过、这一回又在同一处听岔（「拧→零」「零票→灯泡」），说明是这个声音念这个词就像那个词，
+  // 或识别模型在这句上下文里就这么听，再换种子只是又白跑一轮（E09 成片：同几句连着被点名两三轮，每轮重配加旁白检查二十多分钟）。
+  // 听岔记在配音目录的 <配音>.lineasr.json（句子 → 听岔过的字），跨轮、跨次都记着；同一句同一处第二次听岔就停下，列进「待改」请人改写
+  const laNow = {};
+  for (const t of speechFailed) {
+    const f = `build/${beats.id}-${t}.timeline.lineasr.json`;
+    if (fs.existsSync(f)) for (const [s, ds] of Object.entries(JSON.parse(fs.readFileSync(f, 'utf8')))) laNow[s] = [...new Set([...(laNow[s] ?? []), ...ds])];
+  }
+  const laFile = path.resolve('../tts/out', path.basename(audioPath, path.extname(audioPath))) + '.lineasr.json';
+  const laSeen = fs.existsSync(laFile) ? JSON.parse(fs.readFileSync(laFile, 'utf8')) : {};
+  const stuckAsr = Object.entries(laNow).map(([s, ds]) => [s, ds.filter((d) => (laSeen[s] ?? []).includes(d))]).filter(([, ds]) => ds.length);
+  if (stuckAsr.length) {
+    const problems = stuckAsr.map(([s, ds]) => `「${s}」换过种子，逐句回转还是在同一处听岔（${ds.join('、')}）：换种子没用，改写这几个字（换个说法、换同音字，或挪到别的位置）`);
+    stages.push({ name: '旁白检查：换种子也改不掉的听岔', ok: false, secs: '0.0', checks: [], fixes: [], problems, advice: [], artifacts: [], notes: [], tail: '' });
+    console.log(`✗ 旁白检查：换种子也改不掉的听岔（${stuckAsr.length} 句，不再换种子重配）`);
+    for (const p of problems) console.log(`    待改：${p}`);
+  }
+  if (Object.keys(laNow).length) {
+    for (const [s, ds] of Object.entries(laNow)) laSeen[s] = [...new Set([...(laSeen[s] ?? []), ...ds])];
+    fs.writeFileSync(laFile, JSON.stringify(laSeen, null, 1));
+  }
+  if (revoice.length && round < 2 && PY_MLX && !stuckAsr.length) {
     const f = path.resolve('../tts/out', path.basename(audioPath, path.extname(audioPath))) + '.autoreseed.json';
     const auto = fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : {};
     for (const sent of revoice) auto[sent] = Math.max(auto[sent] ?? 0, beats.narration.reseed?.[sent] ?? 0) + 1;

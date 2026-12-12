@@ -84,7 +84,7 @@ function record(name, status, out, t0, list) {
   const checks = [...out.matchAll(/\[(通过|失败)\] ([^：]+)：(.*)/g)].map((m) => ({ ok: m[1] === '通过', name: m[2], detail: m[3] }));
   const problems = [...(out.match(/问题 \d+ 项：\n((?:\s+.*\n?)*)/) || [, ''])[1].trim().split('\n'), ...[...out.matchAll(/^\[错误\] (.*)$/gm)].map((m) => m[1])]
     .map((l) => l.trim()).filter(Boolean);
-  const artifacts = [...out.matchAll(/^(?:设备预览|联系表|理解度测试材料|组件预览|存证)：(\S+)/gm)].map((m) => m[1]);
+  const artifacts = [...out.matchAll(/^(?:设备预览|联系表|理解度测试材料|组件预览|存证|看样片意见)：(\S+)/gm)].map((m) => m[1]);
   // 混音用了哪些素材、分段渲染复用了几段、配音时卡过的句子（[卡句]：试到一半还没过，后来过了的也列上），写进报告
   const notes = [...out.matchAll(/^((?:书写声|音乐|分段渲染)：.*|\[(?:警告|卡句)\] .*)$/gm)].map((m) => m[1]);
   // 建议：创作取舍（风格规范 gates 里的 advice 级），写进报告，不判失败
@@ -200,10 +200,26 @@ if (SAMPLE && libOk && beatsOk && voiceOk) {
   const compiledOk = run(`[${t}] 编译（样片，${S.fps} 帧/秒）`, 'node', ['compiler/compile.mjs', sp, '--target', t, '--no-validate']);
   const usable = compiledOk || (fs.existsSync(tlp) && fs.statSync(tlp).mtimeMs >= tc0);
   if (!compiledOk && usable) skip(`[${t}] 编译的待改`, '样片照出：时间线已写出，待改见上一步，打磨时整片编译再修');
+  let rendered = false;
   if (usable) {
     spawnSync('node', ['compiler/gen-compositions.mjs']);
     if (run(`[${t}] 混音`, PY_QA, ['audio/mix.py', `build/${id}.timeline.json`]))
-      run(`[${t}] 渲染（样片，${Math.round(styleJson.targets[t].w * S.scale)}×${Math.round(styleJson.targets[t].h * S.scale)}）`, 'node', ['render/segmented.mjs', tlp, video, ...audioOf(tlp), '--scale', String(S.scale), '--x264-preset', S.x264Preset]);
+      rendered = run(`[${t}] 渲染（样片，${Math.round(styleJson.targets[t].w * S.scale)}×${Math.round(styleJson.targets[t].h * S.scale)}）`, 'node', ['render/segmented.mjs', tlp, video, ...audioOf(tlp), '--scale', String(S.scale), '--x264-preset', S.x264Preset]);
+  }
+  // 看样片（qa/astra_watch.py，开关 review.astraWatch）：能看视频、听声音的大模型（GPT-6.3 Astra，经本机 Codex 命令行）像零基础的观众那样
+  // 一段一段看完样片，按时间记下哪里没看懂、哪里说的和画的对不上，给内容那一轮当意见（静帧审稿看不到笔跟没跟上话、一段连着看跟不跟得上）。
+  // 会把样片画面和声音发给 OpenAI，所以默认风格里关着（off），私有配置打开。只出意见、不拦（样片不设质量关卡）；一集十几分钟约十几到二十分钟。
+  // 照意见改完重出样片、不想再看一遍时设 PIPE_ASTRA=0
+  const watch = styleJson.gates?.['review.astraWatch'] ?? 'off', watchName = '看样片（像零基础观众那样看一遍）';
+  if (['advice', 'hard'].includes(watch)) { // 只认这两个值：写错了就当没开，别把样片发出去；hard 也只出意见
+    if (process.env.PIPE_ASTRA === '0') skip(watchName, '设了 PIPE_ASTRA=0');
+    else if (!rendered) skip(watchName, '样片没渲出来');
+    else {
+      const wdir = path.join(outDir, 'astra'), log = path.join(wdir, 'watch.log'), t0 = Date.now();
+      console.log(`… ${watchName}：进度边看边写在 ${log}，意见在 ${path.join(wdir, 'notes.md')}`);
+      const { status, out } = await runLogged(PY_QA, ['qa/astra_watch.py', video, tlp, beatsPath, wdir], { log });
+      record(watchName, status, out, t0, stages);
+    }
   }
   skip('旁白检查、画面检查、铅笔与安全区、预览、联系表、理解度材料', '样片（--sample）：只看内容方向，通过后精配、整片渲染时再查');
 }

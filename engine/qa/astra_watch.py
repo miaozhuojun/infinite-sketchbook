@@ -22,8 +22,10 @@
 送出去的是样片的画面和声音、旁白原文和这一集要回答的问题。要用别的模型设 ASTRA_MODEL，codex 不在 PATH 上设 ASTRA_CODEX。
 """
 import argparse
+import atexit
 import hashlib
 import json
+import math
 import os
 import shutil
 import signal
@@ -53,6 +55,30 @@ ap.add_argument("--cache", default=os.path.join(os.path.dirname(os.path.dirname(
 ap.add_argument("--only", default="", help="只看这几段（从 1 数，逗号隔开）")
 ap.add_argument("--plan", action="store_true", help="只打切段的结果，不送")
 args = ap.parse_args()
+
+def _crash(kind, exc, tb):
+    """出了意外（时间线缺字段、ffmpeg 不在……）也不拦样片：记一条警告、写明原因，退出码 0。到这里时 finally 已经杀掉还在跑的 codex"""
+    import traceback
+    sys.stderr.write("".join(traceback.format_exception(kind, exc, tb)))
+    print(f"[警告] 看样片出错，没看完：{exc!r}"[:300], flush=True)
+    sys.stderr.flush()
+    shutil.rmtree(globals().get("work") or "/nonexistent", ignore_errors=True)
+    os._exit(0)
+
+
+sys.excepthook = _crash
+for _sig in (signal.SIGTERM, signal.SIGHUP):  # 被 kill 时也走 finally：codex 在自己的进程组里，收不到发给流水线的信号，要这边去杀
+    signal.signal(_sig, lambda *_: sys.exit(0))
+
+
+def num(x, dflt):
+    """模型写的秒数：不是数、NaN、无穷都当没写"""
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return dflt
+    return v if math.isfinite(v) else dflt
+
 
 PROMPT = """当前目录里的 clip.mp4 是一集科普视频的第 {k}/{n} 段（全片 {total} 里的 {a}–{b}）。视频是纸上手绘：一支笔边说边画，旁白是一个八岁的男孩，底下有字幕。
 这一集要回答的问题：{question}
@@ -101,12 +127,13 @@ def mmss(t):
 
 tl = json.load(open(args.timeline, encoding="utf-8"))
 beats = json.load(open(args.beats, encoding="utf-8"))
-phrases = sorted((p for p in (tl.get("report") or {}).get("phrases") or [] if p.get("text")), key=lambda p: p["at"])
-chapters = sorted(tl.get("chapters") or [{"title": "", "t": 0}], key=lambda c: c["t"])
+isnum = lambda v: isinstance(v, (int, float)) and math.isfinite(v)
+phrases = sorted((p for p in (tl.get("report") or {}).get("phrases") or [] if p.get("text") and isnum(p.get("at"))), key=lambda p: p["at"])
+chapters = sorted((c for c in tl.get("chapters") or [] if isnum(c.get("t"))), key=lambda c: c["t"]) or [{"title": "", "t": 0}]
 end = min(float(tl.get("duration") or 0), float((tl.get("endCard") or {}).get("t0") or 1e9))  # 片尾资料卡不看
 question = (beats.get("brief") or {}).get("question") or "（没写）"
 # 给它看的旁白用字幕（带标点、按屏切好）；没有字幕就用句子（分镜短语连起来，不带标点）
-subs = sorted(({"at": float(x["t0"]), "text": x["text"]} for x in tl.get("subtitles") or [] if x.get("text")), key=lambda x: x["at"]) or phrases
+subs = sorted(({"at": float(x["t0"]), "text": x["text"]} for x in tl.get("subtitles") or [] if x.get("text") and isnum(x.get("t0"))), key=lambda x: x["at"]) or phrases
 os.makedirs(args.outdir, exist_ok=True)
 empty = {"model": args.model, "segments": [], "notes": [], "skipped": None, "tokens": {}}
 
@@ -123,7 +150,7 @@ if end <= 1 or not phrases:
 
 
 def cut_points():
-    """切成两分钟上下一段：先在节的开头切，节太长再在句子开头切；最后剩不到一分钟并进前一段"""
+    """切成两分钟上下一段：先在节的开头切，节太长再在句子开头切；最后剩不到一分钟：并进前一段，并了太长就把这两段在中间的句子开头重切"""
     lo, hi = 60, max(args.seg * 1.4, 90)
     starts = [c["t"] for c in chapters if 0 < c["t"] < end]
     pstarts = [p["at"] for p in phrases if 0 < p["at"] < end]
@@ -134,7 +161,12 @@ def cut_points():
         cuts.append(nxt)
         cur = nxt
     if end - cur < lo and len(cuts) > 1:
-        cuts.pop()
+        prev = cuts[-2]
+        mid = min((x for x in pstarts if prev + lo <= x <= end - lo), key=lambda x: abs(x - (prev + end) / 2), default=None)
+        if end - prev > hi and mid is not None:
+            cuts[-1] = mid
+        else:
+            cuts.pop()
     return list(zip(cuts, cuts[1:] + [end]))
 
 
@@ -206,6 +238,7 @@ for d in os.listdir(args.cache):  # 没看成的段留着 codex 的输出（fail
     if d.startswith("fail-") and time.time() - os.path.getmtime(f) > 3 * 86400:
         os.remove(f)
 work = tempfile.mkdtemp(prefix="astra-watch-")
+atexit.register(shutil.rmtree, work, True)
 
 
 def cut(p):
@@ -301,6 +334,7 @@ def union(spans):
 def read_log(job):
     """从 codex 的输出里读：看视频工具调了哪些窗口（画面、声音各覆盖几秒）、用了多少 token、出了什么错"""
     frames, audio, tokens, errs, calls = [], [], {}, [], 0
+    dur = job["plan"]["b"] - job["plan"]["a"]
     try:
         lines = open(os.path.join(job["d"], "codex.jsonl"), encoding="utf-8", errors="replace").read().splitlines()
     except OSError:
@@ -313,11 +347,10 @@ def read_log(job):
         it = e.get("item") or {}
         if e.get("type") == "item.completed" and it.get("type") == "mcp_tool_call" and str(it.get("tool", "")).endswith("video_view") and not it.get("error"):
             a = it.get("arguments") or {}
-            try:
-                s, t = float(a.get("start", 0)), float(a.get("end", 0))
-            except (TypeError, ValueError):
-                continue
+            s, t = min(max(num(a.get("start"), 0.0), 0.0), dur), min(max(num(a.get("end"), 0.0), 0.0), dur)  # 只算这一段里面的
             calls += 1
+            if t <= s:
+                continue
             mods = a.get("modalities") or ["frames", "audio"]
             if "frames" in mods:
                 frames.append((s, t))
@@ -372,8 +405,10 @@ try:
                 got.update({"seen": {"frames": round(log["frames"], 1), "audio": round(log["audio"], 1), "calls": log["calls"]},
                             "tokens": log["tokens"], "mins": round(mins, 1), "model": args.model, "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
                 results[p["k"]] = got
-                with open(os.path.join(args.cache, p["key"] + ".json"), "w", encoding="utf-8") as fh:
-                    json.dump(got, fh, ensure_ascii=False)
+                dur = p["b"] - p["a"]
+                if log["frames"] >= 0.8 * dur and log["audio"] >= 0.8 * dur:  # 没看全的这次照用、不进缓存，下次重看
+                    with open(os.path.join(args.cache, p["key"] + ".json"), "w", encoding="utf-8") as fh:
+                        json.dump(got, fh, ensure_ascii=False)
                 say(f"  第 {p['k']} 段看完（{mins:.1f} 分，看了 {log['calls']} 次，输入 {log['tokens'].get('input_tokens', 0) / 1e6:.2f}M token）：{len(got['notes'])} 条意见")
                 shutil.rmtree(job["d"], ignore_errors=True)
                 continue
@@ -411,14 +446,12 @@ for p in plan:
     seg["full"] = seen.get("frames", 0) >= 0.8 * dur and seen.get("audio", 0) >= 0.8 * dur
     for k, v in (r.get("tokens") or {}).items():
         res["tokens"][k] = res["tokens"].get(k, 0) + v
-    for n in r["notes"]:
+    for n in r.get("notes") or []:
         if not isinstance(n, dict):
             continue
-        try:
-            t = p["a"] + float(n.get("t", 0))
-            t2 = p["a"] + float(n.get("t2", n.get("t", 0)))
-        except (TypeError, ValueError):
-            t = t2 = p["a"]
+        lt = min(max(num(n.get("t"), 0.0), 0.0), max(dur - 0.1, 0.0))  # 落在这一段里：写出界的不能挂到下一段的句子上
+        lt2 = min(max(num(n.get("t2"), lt), lt), dur)
+        t, t2 = p["a"] + lt, p["a"] + lt2
         i, j = at(phrases, t), at(subs, t)
         kind = str(n.get("kind", ""))
         res["notes"].append({"t": round(t, 1), "t2": round(t2, 1), "seg": p["k"], "kind": kind, "content": kind in CONTENT_KINDS,

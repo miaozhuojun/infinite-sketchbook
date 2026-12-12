@@ -120,6 +120,7 @@ E01 先后踩过的坑，都是同一个原因的不同表现——按句生成�
 - 审听（`astra_listen.py`，关卡 `speech.astra`：默认风格 `off` 不跑，私有配置可以设成 advice 或 hard）（2026-12-12）：能直接听音频的大模型（默认 GPT-6.3 Astra，经本机 Codex 命令行 `codex exec`）逐句听源配音，对着稿子找念错的读音、吞字、多字、换词、数字，顺带断句、语速、音质。为什么要它：逐句回转的识别模型会按上下文把念错的多音字「改回」正字（「还没」念成 huán méi，识别照样写「还没」，拼音就对上了），它听的是读音本身。盲测 15 句真声克隆旁白（埋了 7 处错）：它抓 5 处、识别回转抓 4 处，各漏的不一样（它漏吞字，识别漏多音字），所以是加的一道，不替代逐句回转。
   - 流水线编译完就开跑，和混音、旁白检查同时；句子按 12 句一组、最多 4 组同时送（`ASTRA_BATCH`、`ASTRA_JOBS`），实测一组 15 句约 15 分钟。每句的结论按这句的音频和稿子缓存在 `tts/out/astra/`，重配、改稿后只送变了的句子。
   - hard 时：把握 ≥0.9 的读音、吞字、多字、换词、数字问题，和旁白检查点名的句子一起换种子重配（同一句同一处第二次就停，和逐句回转同一套记法）；别的（把握不够、断句、语速、音质）列成建议。advice 时全列成建议。
+  - 读音登记可疑（2026-12-12）：它每条问题都写「应有的（带拼音）」，拿里面多音字的读音和多音字围栏登记的读音（拼音库 + `readings.json` + 分镜 `narration.readings`，流水线传 `--beats`）比，它说的是这个字的另一个常用读音，就报「「考倒」的「倒」登记念 dao4，审听说该念 dao3」。不看把握（问的是稿子该念什么，不是这条配音念得怎样），缓存里的结论也比。hard 时停在渲染前、这一轮不换种子：登记错了，围栏照着错的读音挑，换种子白换。人核过后改 `narration.readings` 和 `readingsReviewed`，重跑时配音缓存按新读音重判、念错的自动重配；登记没错就把这个词照现在的读音写进 `narration.readings`，写进去的当人核过、不再报。来由：E09 成片 v3 的「考倒」拼音库标成 dào，核读音时跟「倒着算」一起收了，审听同一条配音听了五次都说「应为 kǎo dǎo」，可把握 0.86 不到门槛，只进了建议；拿 E09 的 699 条审听结论试，只报「考倒」和「蒙过去」（该念 mēng，登记成了「蒙混」的 méng）两处，都是真登记错。不比的：没写成「词（拼音）」的、音节数和字数对不上的、它写的读音不是这个字常用读音的、三声写成二声（连读变调）、轻声，和围栏本来不查的 SKIP 字（一、不、还……）。
   - 文件名只用 c01、c02……，提示里只给稿子：盲测时文件叫 wrong.wav，它会照名字猜。它自己用 base64、ffmpeg 把可疑处切出来放慢复听（`--image` 带不了音频）。送的是 16kHz WAV：m4a 体积小，但 E09 整集 13 组里 5 组报「couldn't read the audio input」整组作废，换 WAV 同一组都听出来了；还报这个就把那组拆成两半再试。
   - 没装 codex、连不上 OpenAI（先探一下；连不上的 codex 不退出、一直等网络，跑的时候半分钟看一眼，输出不长、还在等网络就杀掉）、一组没给答案：重试一次（超时的不重试：那是它慢），还不行就记一条警告、列出没判成的句子，不拦片子。整步最多 60 分钟（`ASTRA_BUDGET`），过了不再送新的组。默认去掉代理环境变量再跑 codex，`ASTRA_KEEP_PROXY=1` 保留。会把合成的旁白音频和稿子发给 OpenAI。
 
@@ -148,7 +149,7 @@ E01 先后踩过的坑，都是同一个原因的不同表现——按句生成�
 | 候选和关卡 | `voice.json`：`candidates`、`takeMaxFlat`、`takeMaxEcho`、`takeMinConsistency`、`pitchFloorHz`、`maxTries`、`extraRounds` |
 | 后处理 | `voice.json`：`sentenceLevelDb`（每句基础响度）、`spectralMatchDb`（频谱对齐上限） |
 | 成片检查 | `speech_check.py`，阈值在 `voice.json`：`minSimilarity`、`minConsistency`、`maxEcho`、`maxLevelSpreadDb`、`maxFlatMedian`、`minBak`、`sameSpeaker`；逐句回转的级别在风格规范 `gates` 的 `speech.lineAsr` |
-| 审听 | `astra_listen.py <旁白 timing> <源配音> <结果.json> [--hard]`；级别在风格规范 `gates` 的 `speech.astra`（off / advice / hard）；`ASTRA_MODEL`、`ASTRA_CODEX`、`ASTRA_JOBS`、`ASTRA_BATCH`、`PIPE_ASTRA=0` 这一次不跑 |
+| 审听 | `astra_listen.py <旁白 timing> <源配音> <结果.json> [--beats <分镜>] [--hard]`；级别在风格规范 `gates` 的 `speech.astra`（off / advice / hard）；`ASTRA_MODEL`、`ASTRA_CODEX`、`ASTRA_JOBS`、`ASTRA_BATCH`、`PIPE_ASTRA=0` 这一次不跑 |
 | 像同一个人的数 | `consistency.py <配音.wav> <配音.timing.json>`：音色（Qwen3、CAM++）、像这个孩子、响度、语速、漂移；配音实验都按它出数 |
 | 检查器自测 | `node qa/selftest.mjs <画面基线> --speech-base <按本规范配过音的一集的时间线>` |
 

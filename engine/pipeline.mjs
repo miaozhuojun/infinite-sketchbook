@@ -219,6 +219,20 @@ if (libOk && beatsOk && voiceOk && !SAMPLE) {
   // 混音 → 旁白检查，在渲染之前（草稿也跑）。旁白检查查的是混音写出的成片旁白（tl.narration）和总混（tl.audio），加上源配音和时间线，
   // 一项都不看画面，所以混完就能查。原来排在渲染后面：E03 内容定稿后每次退回都是配音问题，每轮重配都要再等一次二十分钟的渲染
   const noSpeech = beats.narration.synthetic ? '配音是合成提示音，没有人声可查' : PY_MLX ? null : '没有本地配音环境（PY_MLX）';
+  // 审听（tts/astra_listen.py，关卡 speech.astra）：能直接听音频的大模型（GPT-6.3 Astra，经本机 Codex 命令行）逐句听源配音，对着稿子找念错的地方。
+  // 逐句回转的识别模型会按上下文把念错的多音字「改回」正字（「还没」念成 huán méi 照样写「还没」），它听的是读音本身；两样互补，不替代。
+  // 一句送一次（按这句的音频缓存结论），和混音、旁白检查同时跑；会把旁白音频发给 OpenAI，所以默认风格里关着（off），私有配置打开。
+  // hard：把握大的读音、吞字、多字、换词、数字问题，和旁白检查点名的句子一起换种子重配；advice：只列建议。没装 codex、连不上就记一条警告，不拦片子
+  const readJson = (f, dflt) => { try { return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : dflt; } catch { return dflt; } };
+  const astraOut = path.resolve('build', `${beats.id}.astra.json`), astraL = [];
+  const astraLevel = compiled.length ? readJson(`build/${beats.id}-${compiled[0]}.timeline.json`, {}).style?.gates?.['speech.astra'] ?? 'off' : 'off';
+  fs.rmSync(astraOut, { force: true });
+  let astraRun = null;
+  if (astraLevel !== 'off' && process.env.PIPE_ASTRA !== '0') {
+    if (noSpeech) skip('审听（逐句听源配音）', noSpeech, astraL);
+    else astraRun = runAsync('审听（逐句听源配音）', PY_MLX, ['astra_listen.py', path.resolve('data', beats.narration.timing), path.resolve(audioPath), astraOut,
+      ...(astraLevel === 'hard' ? ['--hard'] : [])], { cwd: '../tts' }, astraL);
+  }
   // 混音一个一个混（几个画幅共用同一个重采样的源配音 build/<id>.src48k.wav，同时混会读到写了一半的文件）；旁白检查要载配音、识别模型，也一个一个查
   const mixLock = makeLock(), speechLock = makeLock();
   const pre = Object.fromEntries(compiled.map((t) => [t, []]));
@@ -231,30 +245,34 @@ if (libOk && beatsOk && voiceOk && !SAMPLE) {
     if (!await speechLock(() => runAsync(`[${t}] 旁白检查`, PY_MLX, ['speech_check.py', path.resolve(tl), path.resolve('.')], { cwd: '../tts' }, L))) speechFailed.push(t);
   }));
   for (const t of compiled) stages.push(...pre[t]);
+  if (astraRun) await astraRun;
+  stages.push(...astraL);
+  const astra = readJson(astraOut, null);
+  const astraFlag = astraLevel === 'hard' ? Object.keys(astra?.flag ?? {}) : [];
   const mixed = compiled.filter((t) => pre[t][0]?.ok);
   // 自动换种子重配：旁白检查点名了掉嗓子、破音、硬切、语速不对、回声超标、沙沙声超标（中位数超了时最高的那几句）、逐句回转有出入（关卡 speech.lineAsr 是 hard 时）、多音字明显念错的句子（<时间线>.revoice.json），就给这几句换种子重配，
   // 重新编译、混音、再查，最多两轮，都在渲染之前。配音按句缓存，只有点名的句子重配；配音那边拼好后已经查过一遍，
   // 成片旁白（重采样、插停顿、片段淡入淡出）上偶尔还会查出来（E02 v5）
-  const revoice = [...new Set(speechFailed.flatMap((t) => { const f = `build/${beats.id}-${t}.timeline.revoice.json`; return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : []; }))];
+  const revoice = [...new Set([...speechFailed.flatMap((t) => { const f = `build/${beats.id}-${t}.timeline.revoice.json`; return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : []; }), ...astraFlag])];
   // 逐句回转换种子也改不了的句子：上一回因为听岔换了种子重配、这一回又在同一处听岔（「拧→零」），说明是这个声音念这个词就像那个词，
   // 或识别模型在这句上下文里就这么听，再换种子只是又白跑一轮（E09 成片：同几句连着被点名两三轮，每轮重配加旁白检查二十多分钟）。
   // 只在真换种子的那一轮记下它听岔在哪（配音目录的 <配音>.lineasr.json，跨轮、跨次）；同一句同一处再听岔就停下，列进「待改」请人改写。
   // 旁白检查全过就清掉；改了字就是新句子，重新记
-  const readJson = (f, dflt) => { try { return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : dflt; } catch { return dflt; } };
   const laNow = {};
   for (const t of speechFailed) {
     for (const [s, ds] of Object.entries(readJson(`build/${beats.id}-${t}.timeline.lineasr.json`, {}))) laNow[s] = [...new Set([...(laNow[s] ?? []), ...ds])];
   }
+  for (const s of astraFlag) laNow[s] = [...new Set([...(laNow[s] ?? []), ...(astra.keys?.[s] ?? [])])]; // 审听的问题也一样：换过种子还在同一处，就停下请人改写
   const laFile = path.resolve('../tts/out', path.basename(audioPath, path.extname(audioPath))) + '.lineasr.json';
   const laSeen = readJson(laFile, {});
   const stuckAsr = Object.entries(laNow).map(([s, ds]) => [s, ds.filter((d) => (laSeen[s] ?? []).includes(d))]).filter(([, ds]) => ds.length);
   if (stuckAsr.length) {
-    const problems = stuckAsr.map(([s, ds]) => `「${s}」换过种子，逐句回转还是在同一处听岔（${ds.join('、')}）：换种子没用，改写这几个字（换个说法、换同音字，或挪到别的位置）`);
+    const problems = stuckAsr.map(([s, ds]) => `「${s}」换过种子，逐句回转或审听还是在同一处听出问题（${ds.join('、')}）：换种子没用，改写这几个字（换个说法、换同音字，或挪到别的位置）`);
     stages.push({ name: '旁白检查：换种子也改不掉的听岔', ok: false, secs: '0.0', checks: [], fixes: [], problems, advice: [], artifacts: [], notes: [], tail: '' });
     console.log(`✗ 旁白检查：换种子也改不掉的听岔（${stuckAsr.length} 句，不再换种子重配）`);
     for (const p of problems) console.log(`    待改：${p}`);
   }
-  if (!speechFailed.length) fs.rmSync(laFile, { force: true });
+  if (!speechFailed.length && !astraFlag.length) fs.rmSync(laFile, { force: true });
   if (revoice.length && round < 2 && PY_MLX && !stuckAsr.length) {
     const f = path.resolve('../tts/out', path.basename(audioPath, path.extname(audioPath))) + '.autoreseed.json';
     const auto = fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : {};
@@ -265,13 +283,13 @@ if (libOk && beatsOk && voiceOk && !SAMPLE) {
       for (const x of heardNow) laSeen[x] = [...new Set([...(laSeen[x] ?? []), ...laNow[x]])];
       fs.writeFileSync(laFile, JSON.stringify(laSeen, null, 1));
     }
-    console.log(`\n↻ 旁白检查点名 ${revoice.length} 句（掉嗓子、破音、硬切、语速不对、回声、沙沙声、逐句回转有出入或多音字明显念错），换种子重配、重新混音再查，不渲染（第 ${round + 1} 轮，最多 2 轮）：${revoice.map((x) => `「${x.slice(0, 12)}」`).join('')}`);
+    console.log(`\n↻ 旁白检查点名 ${revoice.length} 句（掉嗓子、破音、硬切、语速不对、回声、沙沙声、逐句回转有出入、多音字明显念错或审听听出念错），换种子重配、重新混音再查，不渲染（第 ${round + 1} 轮，最多 2 轮）：${revoice.map((x) => `「${x.slice(0, 12)}」`).join('')}`);
     const r = spawnSync(process.execPath, process.argv.slice(1), { stdio: 'inherit', env: { ...process.env, PIPE_REVOICE: String(round + 1) } });
     process.exit(r.status ?? 1);
   }
-  const renderable = mixed.filter((t) => !speechFailed.includes(t));
+  const renderable = astraFlag.length ? [] : mixed.filter((t) => !speechFailed.includes(t));
   if (DRAFT) skip('渲染、画面检查、预览与审片材料', '草稿模式（--draft）：配音、编译、时间线检查、混音和旁白检查都跑了，只是不渲染');
-  else if (speechFailed.length) skip('渲染、画面检查、预览与审片材料', `旁白检查没通过（${speechFailed.join('、')}${round ? `，自动换种子重配 ${round} 轮后` : ''}）：先按上面的旁白检查改稿或在分镜里写 reseed，用 --draft 跑到旁白检查通过，再整片渲染`);
+  else if (speechFailed.length || astraFlag.length) skip('渲染、画面检查、预览与审片材料', `旁白检查没通过（${[...speechFailed, ...(astraFlag.length ? ['审听'] : [])].join('、')}${round ? `，自动换种子重配 ${round} 轮后` : ''}）：先按上面的旁白检查改稿或在分镜里写 reseed，用 --draft 跑到旁白检查通过，再整片渲染`);
   // 各画幅一条链同时跑：渲染一次只渲一个（renderLock），一个画幅渲完做检查时，下一个画幅已经在渲了
   const renderLock = makeLock(), bookLock = makeLock();
   const chain = async (t, L) => {
@@ -292,7 +310,7 @@ if (libOk && beatsOk && voiceOk && !SAMPLE) {
     ]);
   };
   const lists = Object.fromEntries(compiled.map((t) => [t, []]));
-  await Promise.all((DRAFT || speechFailed.length ? [] : renderable).map((t) => chain(t, lists[t])));
+  await Promise.all((DRAFT || speechFailed.length || astraFlag.length ? [] : renderable).map((t) => chain(t, lists[t])));
   // 报告里按画幅、按步骤的固定顺序排（同时跑时完成先后不定）
   const ORDER = ['渲染', '版权信息与存证', '画面检查', '设备预览', '审片联系表', '审片联系表（这次改过的段）', '理解度测试材料'];
   const rank = (s) => ORDER.findIndex((k) => s.name.endsWith(`] ${k}`));

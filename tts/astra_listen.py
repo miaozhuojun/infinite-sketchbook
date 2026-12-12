@@ -14,7 +14,7 @@
   - --hard：flag 里有句子就以 [错误] 列出、退出码 1（关卡 speech.astra 是 hard 时）；否则列成 [建议]
   - 没装 codex、连不上、额度用完：这一步记一条 [警告]、写明原因，不拦片子（逐句回转照旧在拦）
 
-联网：默认把代理环境变量去掉再跑 codex（作者本机终端里的代理只转发一部分网站，OpenAI 走系统的直连）；要保留就设 ASTRA_KEEP_PROXY=1。
+联网：默认把代理环境变量去掉再跑 codex（终端里的代理不一定转发 OpenAI）；要保留就设 ASTRA_KEEP_PROXY=1。连不上时 codex 不退出、一直等网络，所以先探一下，跑的时候也盯着。
 送出去的是合成的旁白音频和稿子。要用别的模型设 ASTRA_MODEL，codex 不在 PATH 上设 ASTRA_CODEX。
 """
 import argparse
@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -43,7 +44,8 @@ ap.add_argument("--hard", action="store_true")
 ap.add_argument("--jobs", type=int, default=int(os.environ.get("ASTRA_JOBS", 4)))
 ap.add_argument("--batch", type=int, default=int(os.environ.get("ASTRA_BATCH", 12)))
 ap.add_argument("--min-conf", type=float, default=0.9)
-ap.add_argument("--timeout", type=float, default=30 * 60, help="每组最多等几秒（15 句一组实测约 15 分钟）")
+ap.add_argument("--timeout", type=float, default=30 * 60, help="每组最多等几秒（7 句一组实测约 3 分钟，15 句约 15 分钟）")
+ap.add_argument("--budget", type=float, default=float(os.environ.get("ASTRA_BUDGET", 60)) * 60, help="整步最多等几秒：过了就不再送新的组，没送的记成没判成（流水线在等它）")
 ap.add_argument("--model", default=os.environ.get("ASTRA_MODEL", "gpt-6.3-astra"))
 ap.add_argument("--cache", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "out", "astra"))
 args = ap.parse_args()
@@ -99,7 +101,7 @@ def clip_of(i):
     s = sents[i]
     a = max(s["start"] - 0.08, sents[i - 1]["end"] if i else 0.0)
     b = min(s["end"] + 0.15, sents[i + 1]["start"] if i + 1 < len(sents) else len(audio) / sr)
-    return audio[int(a * sr):max(int(a * sr) + 1, int(b * sr))]
+    return audio[max(0, int(a * sr)):max(0, int(b * sr))]
 
 
 def key_of(text, pcm):
@@ -109,22 +111,25 @@ def key_of(text, pcm):
 
 
 os.makedirs(args.cache, exist_ok=True)
-for d in os.listdir(args.cache):  # 没判成的组留着 codex 的输出备查，放三天
-    if d.startswith("batch-") and time.time() - os.path.getmtime(os.path.join(args.cache, d)) > 3 * 86400:
-        shutil.rmtree(os.path.join(args.cache, d), ignore_errors=True)
-items = []  # (句子, 缓存键, 音频)
+for d in os.listdir(args.cache):  # 没判成的组留着 codex 的输出（fail-*.jsonl）备查，放三天
+    f = os.path.join(args.cache, d)
+    if (d.startswith("fail-") or d.startswith("batch-")) and time.time() - os.path.getmtime(f) > 3 * 86400:
+        shutil.rmtree(f, ignore_errors=True) if os.path.isdir(f) else os.remove(f)
+items = []  # (句子, 缓存键, 音频)；太短切不出来的句子缓存键是 None，记成没判成
 for i, s in enumerate(sents):
-    pcm = clip_of(i)
-    items.append((s["text"], key_of(s["text"], pcm), pcm))
+    pcm, text = clip_of(i), s["text"].strip()
+    items.append((text, key_of(text, pcm) if len(pcm) >= 0.1 * sr else None, pcm))
 verdict, todo = {}, []
 for text, k, pcm in items:
+    if k is None:
+        continue
     try:
         with open(os.path.join(args.cache, k + ".json"), encoding="utf-8") as f:
             verdict[k] = json.load(f)
     except (OSError, ValueError):
         todo.append((text, k, pcm))
 todo = list({k: (t, k, p) for t, k, p in todo}.values())  # 同一句同一段音频只送一次
-n_cached = len(items) - len(todo)
+n_cached = sum(1 for _, k, _ in items if k in verdict)
 say(f"审听（{args.model}）：{len(items)} 句，缓存里判过 {n_cached} 句，这次送 {len(todo)} 句（{args.batch} 句一组，最多 {args.jobs} 组同时跑）")
 
 env = dict(os.environ)
@@ -161,25 +166,43 @@ if offline:  # 判过的照旧用缓存，没判过的记成没判成
 
 
 def start(batch, tries):
-    d = tempfile.mkdtemp(prefix="batch-", dir=args.cache)
-    names = []
-    for j, (text, k, pcm) in enumerate(batch, 1):
-        c = f"c{j:02d}"
-        wav = os.path.join(d, c + ".wav")
-        sf.write(wav, pcm, sr, subtype="PCM_16")
-        if afconvert and subprocess.run([afconvert, "-f", "m4af", "-d", "aac", "-b", "32000", "-c", "1", wav, os.path.join(d, c + ".m4a")],
-                                        capture_output=True).returncode == 0:
-            os.remove(wav)
-            names.append(c + ".m4a")
-        else:
-            names.append(c + ".wav")
-    prompt = PROMPT.format(n=len(batch), first=names[0], last=names[-1], texts="\n".join(f"{n}：{t}" for n, (t, _, _) in zip(names, batch)))
-    log = open(os.path.join(d, "codex.jsonl"), "w")
-    p = subprocess.Popen([codex, "exec", "--json", "--ephemeral", "-m", args.model, "--skip-git-repo-check", "-s", "read-only", "-C", d,
-                          "-o", os.path.join(d, "answer.txt"), "-"], stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, env=env, text=True)
-    p.stdin.write(prompt)
-    p.stdin.close()
-    return {"p": p, "d": d, "log": log, "batch": batch, "names": names, "t0": time.time(), "tries": tries}
+    """起一组：音频和提示放进仓库外的临时目录（codex 只读那个目录），起不来返回带 why 的空任务"""
+    d = tempfile.mkdtemp(prefix="astra-batch-")
+    job = {"p": None, "d": d, "log": None, "batch": batch, "names": [], "t0": time.time(), "tries": tries, "size": -1}
+    try:
+        for j, (text, k, pcm) in enumerate(batch, 1):
+            c = f"c{j:02d}"
+            wav = os.path.join(d, c + ".wav")
+            sf.write(wav, pcm, sr, subtype="PCM_16")
+            if afconvert and subprocess.run([afconvert, "-f", "m4af", "-d", "aac", "-b", "32000", "-c", "1", wav, os.path.join(d, c + ".m4a")],
+                                            capture_output=True).returncode == 0:
+                os.remove(wav)
+                job["names"].append(c + ".m4a")
+            else:
+                job["names"].append(c + ".wav")
+        names = job["names"]
+        prompt = PROMPT.format(n=len(batch), first=names[0], last=names[-1], texts="\n".join(f"{n}：{t}" for n, (t, _, _) in zip(names, batch)))
+        job["log"] = open(os.path.join(d, "codex.jsonl"), "w")
+        job["p"] = subprocess.Popen([codex, "exec", "--json", "--ephemeral", "-m", args.model, "--skip-git-repo-check", "-s", "read-only", "-C", d,
+                                     "-o", os.path.join(d, "answer.txt"), "-"], stdin=subprocess.PIPE, stdout=job["log"], stderr=subprocess.STDOUT,
+                                    env=env, text=True, start_new_session=True)  # 自己一个进程组：杀的时候连它起的 ffmpeg 一起杀
+        job["p"].stdin.write(prompt)
+        job["p"].stdin.close()
+    except (OSError, ValueError) as e:  # codex 起不来、一起来就退出（写提示时管道断了）
+        job["why"] = f"codex 没起来：{e!r}"[:200]
+    return job
+
+
+def stop(job):
+    p = job["p"]
+    if p is not None and p.poll() is None:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            p.kill()
+        p.wait()
+    if job["log"]:
+        job["log"].close()
 
 
 def parse(job):
@@ -218,56 +241,83 @@ def why_failed(job):
     return (errs[-1] if errs else (lines[-1][:200] if lines else "没有输出"))
 
 
+def stalled(job):
+    """半分钟看一眼：codex 连不上时不退出，只是一直等网络。输出这半分钟没长、最后还在等网络，才算卡住（一时断网又连上的不杀）"""
+    if time.time() - job.setdefault("seen", job["t0"]) < 30:
+        return False
+    job["seen"] = time.time()
+    f = os.path.join(job["d"], "codex.jsonl")
+    try:
+        size = os.path.getsize(f)
+        with open(f, "rb") as fh:
+            fh.seek(max(0, size - 4000))
+            waiting = b"waiting for network" in fh.read()
+    except OSError:
+        return False
+    grew, job["size"] = size != job["size"], size
+    return waiting and not grew
+
+
 batches = [todo[i:i + args.batch] for i in range(0, len(todo), args.batch)]
 queue, running, failed, t_all = [(b, 0) for b in batches], [], [], time.time()
-while queue or running:
-    while queue and len(running) < max(1, args.jobs):
-        running.append(start(*queue.pop(0)))
-    time.sleep(2)
-    for job in list(running):
-        late = time.time() - job["t0"] > args.timeout
-        if job["p"].poll() is None and not late:
-            if time.time() - job.setdefault("seen", job["t0"]) < 30:
+deadline = t_all + args.budget
+try:
+    while queue or running:
+        while queue and len(running) < max(1, args.jobs) and time.time() < deadline:
+            running.append(start(*queue.pop(0)))
+        if not running:  # 过了总时限，排着的不再送
+            break
+        time.sleep(2)
+        for job in list(running):
+            now = time.time()
+            if job.get("why"):
+                late = False  # 没起来
+            elif job["p"].poll() is not None:
+                late = False
+            elif now - job["t0"] > args.timeout or now > deadline + 600:
+                late, job["why"] = True, "超时" if now - job["t0"] > args.timeout else "超了审听的总时限"
+            elif stalled(job):
+                late, job["why"] = True, "连不上 OpenAI（codex 一直在等网络）"
+            else:
                 continue
-            job["seen"] = time.time()  # 半分钟看一眼：codex 连不上时不退出，只是一直等网络
-            try:
-                with open(os.path.join(job["d"], "codex.jsonl"), "rb") as f:
-                    f.seek(max(0, os.path.getsize(f.name) - 4000))
-                    late = b"waiting for network" in f.read()
-            except OSError:
-                pass
-            if not late:
-                continue
-            job["why"] = "连不上 OpenAI（codex 一直在等网络）"
-        if late:
-            job["p"].kill()
-            job["p"].wait()
-        job["log"].close()
-        running.remove(job)
-        got = parse(job) if not late else None
-        mins = (time.time() - job["t0"]) / 60
-        if got:
-            for k, v in got.items():
-                verdict[k] = v
-                with open(os.path.join(args.cache, k + ".json"), "w", encoding="utf-8") as f:
-                    json.dump(v, f, ensure_ascii=False)
-            say(f"  一组 {len(job['batch'])} 句判好 {len(got)} 句（{mins:.1f} 分）")
-            shutil.rmtree(job["d"], ignore_errors=True)
-            rest = [x for x in job["batch"] if x[1] not in got]
-            if rest and job["tries"] < 1:
-                queue.append((rest, job["tries"] + 1))
-        else:
-            why = job.get("why") or ("超时" if late else why_failed(job))
-            say(f"  一组 {len(job['batch'])} 句没判成（{mins:.1f} 分）：{why}" + ("，再试一次" if job["tries"] < 1 else ""))
-            if job["tries"] < 1:
+            stop(job)
+            running.remove(job)
+            got = None if job.get("why") else parse(job)
+            mins = (now - job["t0"]) / 60
+            if got:
+                for k, v in got.items():
+                    verdict[k] = v
+                    with open(os.path.join(args.cache, k + ".json"), "w", encoding="utf-8") as f:
+                        json.dump(v, f, ensure_ascii=False)
+                say(f"  一组 {len(job['batch'])} 句判好 {len(got)} 句（{mins:.1f} 分）")
                 shutil.rmtree(job["d"], ignore_errors=True)
+                rest = [x for x in job["batch"] if x[1] not in got]
+                if rest and job["tries"] < 1:
+                    queue.append((rest, job["tries"] + 1))
+                continue
+            why = job.get("why") or why_failed(job)
+            retry = job["tries"] < 1 and not late and time.time() < deadline  # 超时说明它慢，不是偶尔出错，不再试；过了总时限也不再试
+            say(f"  一组 {len(job['batch'])} 句没判成（{mins:.1f} 分）：{why}" + ("，再试一次" if retry else ""))
+            if retry:
                 queue.append((job["batch"], job["tries"] + 1))
             else:
-                failed.append((job["d"], why))
+                keep = os.path.join(args.cache, f"fail-{time.strftime('%Y%m%d-%H%M%S')}-{len(failed)}.jsonl")
+                try:
+                    shutil.copy(os.path.join(job["d"], "codex.jsonl"), keep)
+                except OSError:
+                    keep = None
+                failed.append((keep, why))
+            shutil.rmtree(job["d"], ignore_errors=True)
+finally:  # 出了意外也不留下还在跑的 codex
+    for job in running:
+        stop(job)
+        shutil.rmtree(job["d"], ignore_errors=True)
+if queue:
+    say(f"[警告] 审听超了总时限（{args.budget / 60:.0f} 分），还有 {sum(len(b) for b, _ in queue)} 句没送")
 
 res = {**empty, "checked": len(todo), "cached": n_cached}
 for text, k, _ in items:
-    v = verdict.get(k)
+    v = verdict.get(k) if k else None
     if v is None:
         if text not in res["unchecked"]:
             res["unchecked"].append(text)
@@ -275,6 +325,8 @@ for text, k, _ in items:
     if v["ok"]:
         continue
     conf = v.get("confidence") if isinstance(v.get("confidence"), (int, float)) else 0
+    if not v["issues"]:
+        res["advice"].setdefault(text, []).append(f"它判这句有问题，但没说是哪里（把握 {conf:.2f}）")
     for x in v["issues"]:
         kind, where = str(x.get("kind", "")), str(x.get("where", ""))
         msg = f"{kind}「{where}」：听到 {x.get('heard', '?')}，应为 {x.get('expected', '?')}"
@@ -282,18 +334,16 @@ for text, k, _ in items:
         bucket = res["flag"] if hard else res["advice"]
         if msg not in bucket.setdefault(text, []):
             bucket[text].append(msg)
-        if hard:
-            res["keys"].setdefault(text, [])
-            if f"审听:{kind}:{where}" not in res["keys"][text]:
-                res["keys"][text].append(f"审听:{kind}:{where}")
+        if hard and f"审听:{kind}" not in res["keys"].setdefault(text, []):
+            res["keys"][text].append(f"审听:{kind}")  # 只记哪一类：它写的「哪里」每次措辞不一样（还 / 还没），按字比会认不出是同一处
     if text in res["advice"] and text not in res["flag"] and conf < args.min_conf:
         res["advice"][text] = [m + f"（把握 {conf:.2f}）" for m in res["advice"][text]]
 
 mins = (time.time() - t_all) / 60
 if res["unchecked"] and len(res["unchecked"]) == len({t for t, _, _ in items}):
     res["skipped"] = "连不上 OpenAI" if offline else f"一句都没判成：{failed[-1][1] if failed else '没有答案'}"
-for d, why in failed:
-    say(f"[警告] 审听有一组没判成：{why}（codex 的输出留在 {d}/codex.jsonl）")
+for keep, why in failed:
+    say(f"[警告] 审听有一组没判成：{why}" + (f"（codex 的输出留在 {keep}）" if keep else ""))
 if res["unchecked"]:
     say(f"[警告] 审听：{len(res['unchecked'])} 句没判成，这几句只经过逐句回转：" + "".join(f"「{t[:14]}」" for t in res["unchecked"][:8]))
 n_judged = len({t for t, _, _ in items}) - len(res["unchecked"])

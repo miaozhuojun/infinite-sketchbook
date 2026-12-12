@@ -228,7 +228,7 @@ if (libOk && beatsOk && voiceOk && !SAMPLE) {
   const astraLevel = compiled.length ? readJson(`build/${beats.id}-${compiled[0]}.timeline.json`, {}).style?.gates?.['speech.astra'] ?? 'off' : 'off';
   fs.rmSync(astraOut, { force: true });
   let astraRun = null;
-  if (astraLevel !== 'off' && process.env.PIPE_ASTRA !== '0') {
+  if (['advice', 'hard'].includes(astraLevel) && process.env.PIPE_ASTRA !== '0') { // 只认这两个值：写错了（Hard、on）就当没开，别把音频发出去
     if (noSpeech) skip('审听（逐句听源配音）', noSpeech, astraL);
     else astraRun = runAsync('审听（逐句听源配音）', PY_MLX, ['astra_listen.py', path.resolve('data', beats.narration.timing), path.resolve(audioPath), astraOut,
       ...(astraLevel === 'hard' ? ['--hard'] : [])], { cwd: '../tts' }, astraL);

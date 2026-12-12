@@ -171,15 +171,16 @@ def start(batch, tries):
     job = {"p": None, "d": d, "log": None, "batch": batch, "names": [], "t0": time.time(), "tries": tries, "size": -1}
     try:
         for j, (text, k, pcm) in enumerate(batch, 1):
+            # 送 16kHz 的 WAV：先试过 32kbps 的 m4a（体积小十倍），E09 整集 13 组里 5 组报「We couldn't read the audio input」整组作废，
+            # 同一组换成 WAV 就都听出来了；token 差不多（大头是 codex 自己的上下文，不在音频）
             c = f"c{j:02d}"
             wav = os.path.join(d, c + ".wav")
             sf.write(wav, pcm, sr, subtype="PCM_16")
-            if afconvert and subprocess.run([afconvert, "-f", "m4af", "-d", "aac", "-b", "32000", "-c", "1", wav, os.path.join(d, c + ".m4a")],
-                                            capture_output=True).returncode == 0:
-                os.remove(wav)
-                job["names"].append(c + ".m4a")
-            else:
-                job["names"].append(c + ".wav")
+            if afconvert and sr != 16000:
+                low = os.path.join(d, c + ".16k.wav")
+                if subprocess.run([afconvert, "-f", "WAVE", "-d", "LEI16@16000", wav, low], capture_output=True).returncode == 0:
+                    os.replace(low, wav)
+            job["names"].append(c + ".wav")
         names = job["names"]
         prompt = PROMPT.format(n=len(batch), first=names[0], last=names[-1], texts="\n".join(f"{n}：{t}" for n, (t, _, _) in zip(names, batch)))
         job["log"] = open(os.path.join(d, "codex.jsonl"), "w")
@@ -298,7 +299,10 @@ try:
             why = job.get("why") or why_failed(job)
             retry = job["tries"] < 1 and not late and time.time() < deadline  # 超时说明它慢，不是偶尔出错，不再试；过了总时限也不再试
             say(f"  一组 {len(job['batch'])} 句没判成（{mins:.1f} 分）：{why}" + ("，再试一次" if retry else ""))
-            if retry:
+            if retry and "couldn't read the audio" in why and len(job["batch"]) > 1:  # 有一段读不了整组作废：拆成两半再试，坏的那段只连累半组
+                h = len(job["batch"]) // 2
+                queue += [(job["batch"][:h], job["tries"] + 1), (job["batch"][h:], job["tries"] + 1)]
+            elif retry:
                 queue.append((job["batch"], job["tries"] + 1))
             else:
                 keep = os.path.join(args.cache, f"fail-{time.strftime('%Y%m%d-%H%M%S')}-{len(failed)}.jsonl")

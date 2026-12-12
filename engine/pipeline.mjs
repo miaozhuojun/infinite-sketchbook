@@ -239,6 +239,8 @@ if (libOk && beatsOk && voiceOk && !SAMPLE) {
   // 逐句回转的识别模型会按上下文把念错的多音字「改回」正字（「还没」念成 huán méi 照样写「还没」），它听的是读音本身；两样互补，不替代。
   // 一句送一次（按这句的音频缓存结论），和混音、旁白检查同时跑；会把旁白音频发给 OpenAI，所以默认风格里关着（off），私有配置打开。
   // hard：把握大的读音、吞字、多字、换词、数字问题，和旁白检查点名的句子一起换种子重配；advice：只列建议。没装 codex、连不上就记一条警告，不拦片子
+  // 它说的应有读音和多音字围栏登记的读音对不上（读音登记可疑，astra.registry）：hard 时停在渲染前、这一轮不换种子（围栏照着错的读音挑，换了也白换），
+  // 请人核读音、改分镜 narration.readings；改了以后配音缓存按新读音重判，念错的句子自动重配（E09 v3 的「考倒」：拼音库标成 dào，核读音时漏了）
   const readJson = (f, dflt) => { try { return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : dflt; } catch { return dflt; } };
   const astraOut = path.resolve('build', `${beats.id}.astra.json`), astraL = [];
   const astraLevel = compiled.length ? readJson(`build/${beats.id}-${compiled[0]}.timeline.json`, {}).style?.gates?.['speech.astra'] ?? 'off' : 'off';
@@ -247,7 +249,7 @@ if (libOk && beatsOk && voiceOk && !SAMPLE) {
   if (['advice', 'hard'].includes(astraLevel) && process.env.PIPE_ASTRA !== '0') { // 只认这两个值：写错了（Hard、on）就当没开，别把音频发出去
     if (noSpeech) skip('审听（逐句听源配音）', noSpeech, astraL);
     else astraRun = runAsync('审听（逐句听源配音）', PY_MLX, ['astra_listen.py', path.resolve('data', beats.narration.timing), path.resolve(audioPath), astraOut,
-      ...(astraLevel === 'hard' ? ['--hard'] : [])], { cwd: '../tts' }, astraL);
+      '--beats', path.resolve(beatsPath), ...(astraLevel === 'hard' ? ['--hard'] : [])], { cwd: '../tts' }, astraL);
   }
   // 混音一个一个混（几个画幅共用同一个重采样的源配音 build/<id>.src48k.wav，同时混会读到写了一半的文件）；旁白检查要载配音、识别模型，也一个一个查
   const mixLock = makeLock(), speechLock = makeLock();
@@ -265,6 +267,7 @@ if (libOk && beatsOk && voiceOk && !SAMPLE) {
   stages.push(...astraL);
   const astra = readJson(astraOut, null);
   const astraFlag = astraLevel === 'hard' ? Object.keys(astra?.flag ?? {}) : [];
+  const astraRegistry = astraLevel === 'hard' ? Object.keys(astra?.registry ?? {}) : [];
   const mixed = compiled.filter((t) => pre[t][0]?.ok);
   // 自动换种子重配：旁白检查点名了掉嗓子、破音、硬切、语速不对、回声超标、沙沙声超标（中位数超了时最高的那几句）、逐句回转有出入（关卡 speech.lineAsr 是 hard 时）、多音字明显念错的句子（<时间线>.revoice.json），就给这几句换种子重配，
   // 重新编译、混音、再查，最多两轮，都在渲染之前。配音按句缓存，只有点名的句子重配；配音那边拼好后已经查过一遍，
@@ -289,7 +292,8 @@ if (libOk && beatsOk && voiceOk && !SAMPLE) {
     for (const p of problems) console.log(`    待改：${p}`);
   }
   if (!speechFailed.length && !astraFlag.length) fs.rmSync(laFile, { force: true });
-  if (revoice.length && round < 2 && PY_MLX && !stuckAsr.length) {
+  if (revoice.length && astraRegistry.length) console.log(`\n✗ 审听：${astraRegistry.length} 句读音登记可疑，这一轮不换种子重配（先核读音、改分镜 narration.readings，再重跑）`);
+  if (revoice.length && round < 2 && PY_MLX && !stuckAsr.length && !astraRegistry.length) {
     const f = path.resolve('../tts/out', path.basename(audioPath, path.extname(audioPath))) + '.autoreseed.json';
     const auto = fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : {};
     for (const sent of revoice) auto[sent] = Math.max(auto[sent] ?? 0, beats.narration.reseed?.[sent] ?? 0) + 1;
@@ -303,9 +307,10 @@ if (libOk && beatsOk && voiceOk && !SAMPLE) {
     const r = spawnSync(process.execPath, process.argv.slice(1), { stdio: 'inherit', env: { ...process.env, PIPE_REVOICE: String(round + 1) } });
     process.exit(r.status ?? 1);
   }
-  const renderable = astraFlag.length ? [] : mixed.filter((t) => !speechFailed.includes(t));
+  const astraBlock = astraFlag.length || astraRegistry.length;
+  const renderable = astraBlock ? [] : mixed.filter((t) => !speechFailed.includes(t));
   if (DRAFT) skip('渲染、画面检查、预览与审片材料', '草稿模式（--draft）：配音、编译、时间线检查、混音和旁白检查都跑了，只是不渲染');
-  else if (speechFailed.length || astraFlag.length) skip('渲染、画面检查、预览与审片材料', `旁白检查没通过（${[...speechFailed, ...(astraFlag.length ? ['审听'] : [])].join('、')}${round ? `，自动换种子重配 ${round} 轮后` : ''}）：先按上面的旁白检查改稿或在分镜里写 reseed，用 --draft 跑到旁白检查通过，再整片渲染`);
+  else if (speechFailed.length || astraBlock) skip('渲染、画面检查、预览与审片材料', `旁白检查没通过（${[...speechFailed, ...(astraBlock ? [astraFlag.length ? '审听' : '审听：读音登记可疑'] : [])].join('、')}${round ? `，自动换种子重配 ${round} 轮后` : ''}）：先按上面的旁白检查改稿、核读音或在分镜里写 reseed，用 --draft 跑到旁白检查通过，再整片渲染`);
   // 各画幅一条链同时跑：渲染一次只渲一个（renderLock），一个画幅渲完做检查时，下一个画幅已经在渲了
   const renderLock = makeLock(), bookLock = makeLock();
   const chain = async (t, L) => {
@@ -326,7 +331,7 @@ if (libOk && beatsOk && voiceOk && !SAMPLE) {
     ]);
   };
   const lists = Object.fromEntries(compiled.map((t) => [t, []]));
-  await Promise.all((DRAFT || speechFailed.length || astraFlag.length ? [] : renderable).map((t) => chain(t, lists[t])));
+  await Promise.all((DRAFT || speechFailed.length || astraBlock ? [] : renderable).map((t) => chain(t, lists[t])));
   // 报告里按画幅、按步骤的固定顺序排（同时跑时完成先后不定）
   const ORDER = ['渲染', '版权信息与存证', '画面检查', '设备预览', '审片联系表', '审片联系表（这次改过的段）', '理解度测试材料'];
   const rank = (s) => ORDER.findIndex((k) => s.name.endsWith(`] ${k}`));

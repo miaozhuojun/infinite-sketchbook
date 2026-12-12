@@ -121,13 +121,23 @@ PAIR = re.compile(r"([一-鿿]+)\s*[（(]\s*([^（）()]*?)\s*[）)]")  # 「考
 SYLLABLE = re.compile(r"[a-zāáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜüê]+")
 
 
+NOT_THIS = re.compile(r"(不是|不念|不读|而非|别念|别读)[^（）()]*$")  # 「应念考倒（kǎo dǎo），不是考到（kǎo dào）」：后面那个是它说不对的读法
+
+
 def said_readings(expected):
-    """它写的「应有的」里的 [(词, [每个字的读音 TONE3])]：括号里有好几种写法（「kǎo dǎo，连读为 káo dǎo」）只取第一种，
-    音节数要和字数一样（「各配各的（第一个各）」这种说明不算）"""
+    """它写的「应有的」里的 [(词, [每个字的读音 TONE3])]：括号里有好几种写法（「kǎo dǎo，连读为 káo dǎo」）只取第一种。
+    音节数要和字数一样（「各配各的（第一个各）」这种说明不算）；字比音节多时取最后几个字（「应读作考倒（kǎo dǎo）」）；
+    前面说「不是、不念」的那一对不算"""
     from pypinyin.contrib.tone_convert import to_tone3
-    out = []
-    for word, inner in PAIR.findall(str(expected or "")):
+    text, out, last = str(expected or ""), [], 0
+    for m in PAIR.finditer(text):
+        word, inner = m.group(1), m.group(2)
+        before, last = text[last:m.start()] + word, m.end()
+        if NOT_THIS.search(before):
+            continue
         syl = re.split(r"[，,；;／/、]|或", inner)[0].lower().split()
+        if syl and len(word) > len(syl):
+            word = word[-len(syl):]
         if len(syl) == len(word) and all(SYLLABLE.fullmatch(x) for x in syl):
             out.append((word, [to_tone3(x.replace("ü", "v"), neutral_tone_with_five=True) for x in syl]))
     return out
@@ -432,14 +442,23 @@ try:
     if args.beats:
         confirmed = (json.load(open(args.beats, encoding="utf-8")).get("narration") or {}).get("readings") or {}
         PG.apply_readings(confirmed)
+    lost = []
     for text, k, _ in items:
         v = verdict.get(k) if k else None
         if not v or v["ok"] or text in res["registry"]:
             continue
-        for c in registry_conflicts(text, v["issues"], confirmed):
+        try:
+            found = registry_conflicts(text, v["issues"], confirmed)
+        except Exception as e:  # 一句的结论不成样子：只少这一句
+            lost.append(f"「{text[:14]}」{e!r}"[:120])
+            continue
+        for c in found:
             what = f"「{c['ch']}」" if c["word"] == c["ch"] else f"「{c['word']}」的「{c['ch']}」"
-            fix = f"（照它说的写：{json.dumps(c['fix'], ensure_ascii=False)}）" if c["fix"] else ""
+            one = c["fix"] and len(next(iter(c["fix"]))) == 1  # 单字写进 readings 会改掉全集这个字
+            fix = (f"（照它说的写：{json.dumps(c['fix'], ensure_ascii=False)}" + ("，这是单字，会改掉全集每个「" + c["ch"] + "」，最好连着前后的字写成词" if one else "") + "）") if c["fix"] else ""
             res["registry"].setdefault(text, []).append(f"{what}登记念 {c['py']}，审听说该念 {c['said']}{fix}")
+    if lost:
+        say(f"[警告] 审听：{len(lost)} 句的读音登记没比成：" + "；".join(lost[:3]))
 except Exception as e:  # 拼音库、分镜读不了：只少这一项，审听照旧
     say(f"[警告] 审听：读音登记没比成（{e!r}"[:200] + "）")
 

@@ -135,6 +135,23 @@ expectFail('镜头最远那次移动压到上限的 2 倍速（甩镜头）', (t
   const m = tl.camera.filter((x) => x.t1 > x.t0).sort((a, b) => far(b) - far(a))[0];
   m.t1 = m.t0 + Math.max(0.05, far(m) / (2 * (tl.style.motion.flightSpeed ?? tl.style.motion.moveSpeed))); // 压到上限的 2 倍速（固定 0.8 秒时，演示片最远一次也才 600px，压完仍不超速）
 }, pencil, '[失败] 镜头不甩');
+// 镜头缩放太急（camera.zoomRate，默认建议级；私有配置升成 hard，所以只认点名和这次移动，不认级别）：
+// 挑缩放最多的一次镜头移动，压到每秒缩放是上限的平方（对数上 2 倍急）；演示片里缩放都不大时先把这次的终点倍数放大到 1.6 倍
+// （审片 E10 v1：片尾全景 4.7 秒拉远 9 倍、再 3.5 秒推近 11 倍，「镜头不甩」只量平移，没拦住）
+// 压完要比基线里别的移动都急（报告只列最急的 5 次），所以至少是上限的平方，基线里本来就更急时再急两成
+{
+  const lr = (m) => Math.abs(Math.log(m.to.z / m.from.z)), moves = base.camera.filter((x) => x.t1 > x.t0);
+  const zi = moves.length ? base.camera.indexOf(moves.reduce((a, b) => (lr(b) > lr(a) ? b : a))) : -1;
+  if (zi < 0) skip('缩放最多的那次镜头移动压到上限的 2 倍急（像 E10 v1 片尾全景猛拉）', '基线里没有镜头移动');
+  else expectFail('缩放最多的那次镜头移动压到上限的 2 倍急（像 E10 v1 片尾全景猛拉）', (tl) => {
+    const zMax = tl.style.motion.maxZoomRate ?? 1.4, m = tl.camera[zi];
+    const fastest = Math.max(...moves.map((x) => lr(x) / (x.t1 - x.t0)));
+    if (lr(m) < Math.log(1.2)) m.to = { ...m.to, z: m.from.z * 1.6 };
+    m.t1 = m.t0 + lr(m) / Math.max(2 * Math.log(zMax), fastest * 1.2);
+    const span = `${m.t0.toFixed(2)}–${m.t1.toFixed(2)}s`;
+    return { expect: (out) => out.split('\n').some((l) => /^\[(失败|建议)\] 镜头缩放不急/.test(l) && l.includes(span)) };
+  }, pencil);
+}
 // 镜头到位后对着空纸讲（camera.idle，默认建议级；私有配置可能升成 hard，所以只认点名，不认级别）：挑一次到位时没在写、之后旁白还要讲一阵的换取景，
 // 把到位以后的画面（笔画、笔的轨迹、发光、后面的镜头）整体往后推，旁白不动——就是 E05 v1 换节镜头提前飞走、对着空纸讲 7 秒的样子
 {

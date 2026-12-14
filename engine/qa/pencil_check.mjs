@@ -4,7 +4,7 @@
 //   3. 运笔流畅：笔尖在屏幕上每 1/60 秒位移 ≤ 60px，每一笔至少写 3/60 秒（否则像掉帧/瞬移）
 //   4. 笔身不出画：笔尖在画面里时，整支铅笔都要在画布内（审片发现方版铅笔被右边缘切掉）；从画外飞入、飞出画外的那两段移动不算
 //   5. 顿悟时镜头不拉远：role=aha 的句子说完后再停 aha.holdAfter 秒之前，镜头只能推近或保持（审片发现顿悟时反而拉远）
-//   5b. 镜头不甩：每次镜头移动的屏幕平均平移速度不超过 motion.flightSpeed（留 15%）
+//   5b. 镜头不甩：每次镜头移动的屏幕平均平移速度不超过 motion.flightSpeed（留 15%）；缩放每秒不超过 motion.maxZoomRate 倍（「镜头缩放不急」，camera.zoomRate）
 //   5c. 镜头到位后不对着空纸讲：换取景到位后、下一笔（或发光、下一次镜头移动）之前，旁白在讲的时间不超过 motion.maxIdleAfterMove 秒（E05 v1：空纸 7 秒）
 // 笔身、影子、字幕框的几何和编译器的避让共用 src/timeline.ts 里的同一份定义。
 //   6. 停笔不压正在讲的东西：笔停够 0.5 秒时，笔身不压已写出的文字、刚画完的元素，推近镜头里还有焦点元素
@@ -17,7 +17,7 @@
 // 用法：node qa/pencil_check.mjs build/<id>.timeline.json
 import '../compiler/node_version.mjs'; // 先查 Node 版本
 import fs from 'node:fs';
-const { pencilPose, cameraAt, pencilBodyPts, pencilFootprint, subtitleBox, inBox, isFlight, idleAfterCamera, SUB_MARGIN } = await import('../src/timeline.ts'); // .ts 用 await import：Node 版本低时先看到上面那条说明
+const { pencilPose, cameraAt, pencilBodyPts, pencilFootprint, subtitleBox, inBox, isFlight, idleAfterCamera, zoomRate, zoomSecs, SUB_MARGIN } = await import('../src/timeline.ts'); // .ts 用 await import：Node 版本低时先看到上面那条说明
 
 const tl = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const fails = [];
@@ -114,13 +114,27 @@ if (vMax) for (const m of tl.camera ?? []) {
   if (v > vMax * 1.15) fast.push(`${m.t0.toFixed(2)}–${m.t1.toFixed(2)}s 平均 ${v.toFixed(0)}px/s${m.focus ? '（推近）' : ''}`);
 }
 check('镜头不甩', !fast.length, fast.length ? `${fast.length} 次镜头移动太快（上限 ${vMax}px/s）：` + fast.slice(0, 5).join('、') : vMax ? `每次镜头移动平均平移不超过 ${vMax}px/s` : '风格里没写 flightSpeed，不查', 'camera.flightSpeed');
+const sayAt = (t) => (tl.report?.phrases ?? []).findLast((p) => p.at <= t + 1e-6)?.text ?? '';
+
+// 5b'. 镜头缩放不急：每次镜头移动平均每秒放大（或缩小）不超过 motion.maxZoomRate 倍（src/timeline.ts 的 zoomRate，编译排回看、换节飞行时同一个算法），
+//     推近、换节、回看、片尾全景都算。上面那项只量平移，缩放再猛也拦不住：
+//     审片 E10 v1 片尾回顾 4.7 秒拉远 9 倍（每秒 1.6 倍）、再 3.5 秒推近 11 倍（每秒 2 倍），用户说过缩放大会晕；更早一支单集片尾 3.6 秒拉远 3.5 倍（每秒 1.42 倍），审片也说拉远太急。
+//     上限按 E01–E10 和单集的定稿时间线定：普通取景、推近最快每秒 1.36 倍（E10 v2 最快 1.33）。点名的是镜头到位时在说的那句
+const zMax = tl.style?.motion?.maxZoomRate ?? 1.4, zfast = [];
+for (const m of tl.camera ?? []) {
+  const r = zoomRate(m);
+  if (r <= zMax) continue;
+  const kind = m.curve === 'glide' || m.to.overview ? '全景' : m.to.revisit ? '回看' : m.focus ? '顿悟' : ''; // 顿悟句的镜头也可能是拉远（一节以顿悟句开头时直接飞到推近的取景）
+  zfast.push({ r, s: `${m.t0.toFixed(2)}–${m.t1.toFixed(2)}s${kind ? `（${kind}）` : ''} ${m.from.z.toFixed(2)}→${m.to.z.toFixed(2)}，每秒 ${r.toFixed(2)} 倍，至少要走 ${zoomSecs(m.from.z, m.to.z, zMax).toFixed(1)}s（「${sayAt(m.t1 - 0.01).slice(0, 14)}」）` });
+}
+zfast.sort((a, b) => b.r - a.r); // 最急的排前面
+check('镜头缩放不急', !zfast.length, zfast.length ? `${zfast.length} 次镜头缩放太急（每秒最多 ${zMax} 倍）：` + zfast.slice(0, 5).map((x) => x.s).join('；') + '。全景：那几句说长一点，或者不拉全景、直接回看（E10 v2 的改法）；换取景、顿悟：挪一挪版式，让前后两镜的取景倍数靠近一点' : `每次镜头移动每秒缩放不超过 ${zMax} 倍`, 'camera.zoomRate');
 
 // 5c. 镜头到位后不对着空纸讲（判定在 src/timeline.ts 的 idleAfterCamera，自测也用它挑注入点）：换取景（不算推近、回看、全景长镜头）到位以后，
 //     到下一笔、发光或下一次镜头移动之前，旁白在讲的时间超过 motion.maxIdleAfterMove 秒。
 //     审片 E05 v1：换节镜头在上一句说完前就飞走，五处提前离场，205 秒那处对着空纸讲了 7 秒（E04 复盘同一类，第二次出现做成检查）
 const maxIdle = tl.style?.motion?.maxIdleAfterMove ?? 2.5;
 const idle = idleAfterCamera(tl).filter((x) => x.idle > maxIdle);
-const sayAt = (t) => (tl.report?.phrases ?? []).findLast((p) => p.at <= t + 1e-6)?.text ?? '';
 check('镜头到位后不对着空纸讲', !idle.length, idle.length ? `${idle.length} 处镜头到位后旁白讲了很久才有新笔画（上限 ${maxIdle}s）：` + idle.slice(0, 6).map((x) => `${x.arrive.toFixed(2)}s 到位、${x.next.toFixed(2)}s 才动，讲了 ${x.idle.toFixed(1)}s（「${sayAt(x.arrive).slice(0, 12)}」）`).join('；') + '。把这句的第一个动作提到更早的词上，或这一句先画点什么' : `每次换取景到位后 ${maxIdle}s 旁白内就有新笔画`, 'camera.idle');
 
 

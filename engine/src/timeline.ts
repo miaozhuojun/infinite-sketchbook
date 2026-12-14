@@ -120,6 +120,16 @@ export function glideAt(from: Cam, to: Cam, e: number): Cam {
   const px = (to.x * to.z - from.x * from.z) / (to.z - from.z), py = (to.y * to.z - from.y * from.z) / (to.z - from.z);
   return { x: px + (from.x - px) * from.z / z, y: py + (from.y - py) * from.z / z, z };
 }
+// 镜头缩放快慢：一次移动平均每秒放大（或缩小）几倍 =（两头较大的倍数 ÷ 较小的）^(1 / 秒数)，拉远、推近一样算。
+// 检查（qa/pencil_check.mjs「镜头缩放不急」）和编译（回看、换节飞行按它放慢）共用这一份（审片 E10 v1：片尾全景 4.7 秒拉远 9 倍、再 3.5 秒推近 11 倍）
+export function zoomRate(m: { t0: number; t1: number; from: Cam; to: Cam }): number {
+  const d = m.t1 - m.t0;
+  return d > 0 ? Math.exp(Math.abs(Math.log(m.to.z / m.from.z)) / d) : 1;
+}
+// 从 z0 缩放到 z1、每秒不超过 maxRate 倍，至少要走几秒（没写上限或上限不大于 1 时不管，返回 0）
+export function zoomSecs(z0: number, z1: number, maxRate?: number | null): number {
+  return maxRate && maxRate > 1 ? Math.abs(Math.log(z1 / z0)) / Math.log(maxRate) : 0;
+}
 export function camLerp(m: CamMove, t: number): Cam {
   const u = progress(t, m.t0, m.t1);
   if (m.curve === 'glide') return glideAt(m.from, m.to, glideEase(u, m.t1 - m.t0));

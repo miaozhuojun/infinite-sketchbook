@@ -550,14 +550,37 @@ def soften_edges(x, sr, ms=10.0):
     return x
 
 
+def art_span(words, gap_cap=0.12):
+    """(字数, 嘴在动的秒数)：art_rate 的分子分母"""
+    ws = [w for w in words if w.get("text")]
+    if not ws:
+        return 0, 0.0
+    t = sum(w["end"] - w["start"] for w in ws) + sum(min(gap_cap, max(0.0, b["start"] - a["end"])) for a, b in zip(ws, ws[1:]))
+    return sum(len(w["text"]) for w in ws), t
+
+
 def art_rate(words, gap_cap=0.12):
     """说话的语速（字/秒）：只算嘴在动的时间，字间停顿最多算 gap_cap 秒。逗号处的停顿不算进去，
     长句、短句、带逗号和不带逗号的句子才能放在一起比（原来的「字数 / 首字到末字」把停顿算进去，带逗号的句子显得慢）"""
-    ws = [w for w in words if w.get("text")]
-    if not ws:
+    n, t = art_span(words, gap_cap)
+    return n / max(t, 0.3) if n else 0.0
+
+
+# 短句的语速按区间量（2026-12-14）。对齐器的时间戳是 80ms 一格（Qwen3-ForcedAligner 每个字的时长都是 0.08 秒的整数倍），
+# 字少的句子量出来的语速跟着格子跳：同一条配音句首多垫 0/20/40/60ms 静音再对齐，art_rate 最快最慢差多少（缓存里 2026-11-30 以后 238 条）：
+# 3–6 个字中位 6.0%、最多 9.3%；7–9 个字 4.0%；10–11 个字 2.9%；21 个字以上 2% 上下。差的一半（±3%）在 6 个字、1.5 秒的句子上约 ±0.045 秒。
+# 所以不到 rate.shortChars（默认 10）个字的句子，嘴在动的时长按 ± rate.shortSlack 秒（默认 0.04）的区间算，区间里有一个语速落在容差里就算过：
+# 量不准的那一截不算到句子头上（E10 成片一句 7 个字的问句为音色一致重配了两次，每次前 15 个种子里 9 个是「语速不对」，各试满 30 个没配出来）。
+# 容差（takeTol、maxDev）不变，长句照原样量；相邻两句差多少（maxJump）、挑候选的语速分（rate_cost）也照原样量，不放宽
+def rate_dev(words, rate):
+    """语速离 rate.target 差多少（比例，≥0）：art_rate 和目标的偏差；不到 shortChars 个字的句子按 ±shortSlack 秒的时长区间取最接近目标的那一头"""
+    n, t = art_span(words)
+    T = rate["target"]
+    slack = rate.get("shortSlack", 0.04) if n < rate.get("shortChars", 10) else 0.0
+    lo, hi = n / max(t + slack, 0.3), n / max(t - slack, 0.3)
+    if slack > 0 and lo <= T <= hi:
         return 0.0
-    t = sum(w["end"] - w["start"] for w in ws) + sum(min(gap_cap, max(0.0, b["start"] - a["end"])) for a, b in zip(ws, ws[1:]))
-    return sum(len(w["text"]) for w in ws) / max(t, 0.3)
+    return min(abs(lo / T - 1), abs(hi / T - 1))
 
 
 # 多音字明显念错（配音挑「判不过、只好用最像的一条」时不要它；旁白检查拦它，speech_check.py 的 0n）：三条都占才算。
@@ -587,9 +610,8 @@ def line_defects(x, sr, words, voice, floor_hz=None):
         out.append("硬切 " + "、".join(f"{k}音 {t:.2f}s {d:.0f}dB" for k, t, d in h))
     R = voice.get("rate") or {}
     if R.get("target") and sum(len(w["text"]) for w in words) >= R.get("minChars", 3):
-        r = art_rate(words)
-        if abs(r / R["target"] - 1) > R.get("maxDev", 0.10):
-            out.append(f"语速 {r:.2f} 字/秒（目标 {R['target']}，最多差 {R.get('maxDev', 0.10):.0%}）")
+        if rate_dev(words, R) > R.get("maxDev", 0.10):  # 短句按时长区间量（见 rate_dev）
+            out.append(f"语速 {art_rate(words):.2f} 字/秒（目标 {R['target']}，最多差 {R.get('maxDev', 0.10):.0%}）")
     return out
 
 

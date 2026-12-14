@@ -28,6 +28,9 @@
  "flatNote": "说话时的沙沙声（可选，0 表示不查）：用 voice.py 的 voiced_flatness 量你满意的配音和真人录音，逐句上限 takeMaxFlat 取满意配音里最高的那句，全片中位上限 maxFlatMedian 略高一点。参考音带底噪时克隆出来的声音会一开口就沙沙响，先用 denoise_ref.py 把参考音去噪",
  "fallbackNote": "可选：fallbackMood 写 moods 里的一个名字。某句用默认参考音试满 maxTries 次都过不了，就自动改用它再试",
  "extraRounds": 0,
+ "splitStuck": false,
+ "consistencyRounds": 1,
+ "stuckNote": "卡住的句子早点放弃：一句试满 maxTries × (1 + extraRounds) 个种子还没过，splitStuck 写 true 才再拆成两半配（默认不拆：换中文声音包以后拆两半没救回过一句）；拼好后为音色一致重配只试 consistencyRounds 轮（每轮 maxTries 个），配不出来就用最像的一条，低于 minConsistency 的打 [警告]、要改说法",
  "takeMinConsistency": 0,
  "minConsistency": 0,
  "consistencyNote": "可选：每句都是同一个人。按句生成时音色会一句句地飘；takeMinConsistency 是生成时每句和整集平均音色的相似度下限（不够就换种子），minConsistency 是旁白检查里最低一句的下限，先量你满意的配音再定",
@@ -74,7 +77,7 @@
   "takeTol": 0.08,
   "maxDev": 0.1
  },
- "rateNote": "语速一致：target 是这个声音说话的语速（字/秒，只算嘴在动的时间，voice.py 的 art_rate）；生成时候选离它超过 takeTol 不要，拼好后、成片旁白检查时每句离它超过 maxDev 的自动重配。语气只改音区和起伏，不改语速",
+ "rateNote": "语速一致：target 是这个声音说话的语速（字/秒，只算嘴在动的时间，voice.py 的 art_rate）；生成时候选离它超过 takeTol 不要，拼好后、成片旁白检查时每句离它超过 maxDev 的自动重配。语气只改音区和起伏，不改语速。不到 shortChars（默认 10）个字的短句，时长按 ± shortSlack 秒（默认 0.04）的区间量（对齐器 80ms 一格，几个字的句子量出来跟着格子跳），容差不变；相邻两句差多少（maxJump）照原样量",
  "sameSpeaker": {
   "minIdentity": 0.5,
   "minSec": 1.5,

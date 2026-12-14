@@ -29,7 +29,7 @@ import numpy as np
 import soundfile as sf
 from mlx_audio.stt import load as load_stt
 from mlx_audio.tts.utils import load_model
-from voice import clearly_wrong, tail_burst, trim_tail, phrasing, stray_text, stray_excess, read_numbers, said_text, pitch_breaks, hard_edges, soften_edges, art_rate, line_defects, load_voice, similarity, pitch_drops, weak_chars, voiced_flatness, embedding, echo_ms, pause_points, prosody, tone_cost, flow_cost, rate_cost, active_level_db, spectral_match, ltas
+from voice import clearly_wrong, tail_burst, trim_tail, phrasing, stray_text, stray_excess, read_numbers, said_text, pitch_breaks, hard_edges, soften_edges, art_rate, rate_dev, line_defects, load_voice, similarity, pitch_drops, weak_chars, voiced_flatness, embedding, echo_ms, pause_points, prosody, tone_cost, flow_cost, rate_cost, active_level_db, spectral_match, ltas
 
 ap = argparse.ArgumentParser()
 ap.add_argument("text")
@@ -106,6 +106,7 @@ if FAST:  # 样片：只留念对、对齐、时长合理、没有掉音这几�
     FLOOR = GEN_FLOOR = GEN_BAK = MAX_FLAT = MAX_ECHO = 0
     NO_BREAKS, RATE, CANDS, FLOW = False, {}, 1, None
 PREV = {}
+PREV_RATE = 0.0  # 上一句选定那条的语速（字/秒）：短句放宽要和它比 maxJump，FLOW 开没开都记（对话换了人清零）
 if GEN_BAK:
     from dnsmos import score as dnsmos_score
     bak_of = lambda a, r: dnsmos_score(a, r)[0][1]
@@ -302,6 +303,51 @@ def poly_mark(meta_path):
         os.replace(meta_path + ".tmp", meta_path)  # 先写临时文件再换：中途断了不留半截 json
 
 
+# 缓存复查的结论（2026-12-14，E10 成片句子全走缓存时主讲配音每遍还要 5 分钟上下）：缓存里一句过了复查（掉嗓子、破音、语速、句尾响声、
+# 多音字、回声、沙沙声、断句……），在 <键>.checked 里记下「这一份声音、这一份 json、这一套检查」的指纹。下次跑三样都没变就沿用结论、不再重查：
+# 指纹 = 声音文件和 json 的内容（多音字记号、bak、退路记号都在 json 里）、.postfail、句子原文，加上检查程序（qwen_clone.py、voice.py、
+# polyphone_guard.py、tone_check.py、readings.json）、音色配置文件和这一集核过的读音（--readings）。任何一样变了就照旧全查。
+# 精配和样片快配各记各的（.checked、.checked.fast），查的项目不一样
+_HERE = os.path.dirname(os.path.abspath(__file__))
+CHECK_SIG = hashlib.sha1(b"".join(open(os.path.join(_HERE, f_), "rb").read() for f_ in ("qwen_clone.py", "voice.py", "polyphone_guard.py", "tone_check.py", "readings.json")
+                                  if os.path.exists(os.path.join(_HERE, f_)))
+                         + open(args.voice or os.path.join(_HERE, "voice.json"), "rb").read()
+                         + json.dumps([_RD, FAST, args.temperature], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+CHECKED = ".checked.fast" if FAST else ".checked"
+
+
+def verdict_sig(key, text):
+    h = hashlib.sha1(CHECK_SIG.encode() + text.encode())
+    for ext in (".wav", ".json", ".postfail"):
+        h.update(ext.encode() + (open(key + ext, "rb").read() if os.path.exists(key + ext) else b"-"))
+    return h.hexdigest()
+
+
+def checked_ok(key, text):
+    """缓存里这一句上次复查过了、声音 json 检查程序都没变"""
+    try:
+        return not args.no_cache and open(key + CHECKED, encoding="utf-8").read() == verdict_sig(key, text)
+    except OSError:
+        return False
+
+
+def mark_checked(key, text):
+    with open(key + CHECKED + ".tmp", "w", encoding="utf-8") as f_:
+        f_.write(verdict_sig(key, text))
+    os.replace(key + CHECKED + ".tmp", key + CHECKED)
+
+
+def take_meta(sent, seed, note, rel, bk=None):
+    """缓存里一句的 json。主循环和拼好后的几种重配（字偏弱、成片口径、音色一致）都用它写，记号一样全：多音字判过（这一条在 POLY_OK 里）、
+    DNSMOS 背景分、沙沙声和断句退路、「没判过、用最像的一条」的上下文。原来拼好后重配写缓存时只写了声音和逐字时间，没有多音字记号：
+    下次跑缓存复查把这一条当没判过、重判，照同音字写法配的那条（E10 有一句的多音字照同音字写法配成）按原写法判成念错，
+    整句重配、拼好后又硬切、再重配，句子全走缓存也每遍多花两分半钟"""
+    return {"text": sent, "seed": seed, "note": note, "words": rel, **({"bak": round(bk, 3)} if bk is not None else {}),
+            **({"poly": POLY_SIG_LIGHT if FAST else POLY_SIG} if POLY_SIG and (sent, seed) in POLY_OK else {}),
+            **({"flatFallback": MAX_FLAT} if FLAT_FALLBACK in (note or "") else {}), **({"strayFallback": True} if STRAY_FALLBACK in (note or "") else {}),
+            **({"polyCtx": next((q["ctx"] for q in reversed(POLY_LOG) if q["text"] == sent and q["kind"].startswith("没判过")), [])} if POLY_FALLBACK in (note or "") else {})}
+
+
 def poly_bad(audio, sr_, rel, text, R, fresh=False):
     """这条声音里核过的多音字有没有念错：返回念错的那几条（polyphone_guard.check_sentence 的结果）。没核过的不拦，可疑的记进报告。
     样片快配轻查（用户 2026-11-26 看 e07-fur 样片：「有明显的多音字读错了」，选了「样片也查」；原来 11-21 定样片不查）：
@@ -411,12 +457,21 @@ def heard_as(text, since=0):
 # 一句话从 make_take 开始配（主循环、拼好后的重配都是），试到上限（maxTries × (1 + extraRounds) 个种子）的一半还没有一条过关，
 # 立刻打一行「[卡句]」：原文、试了几个种子、各类原因的次数、回转识别听成了什么。不停下，接着试完；
 # 流水线把这一行当场打在终端上，完整输出边跑边写在 tts/out/<id>.<说话人>.voice.log，几分钟就知道是哪一句、为什么，可以先去改写它
-LIMIT = args.max_tries * (1 + voice.get("extraRounds", 0))
-WATCH = {}  # 句子 → 这一次配它的记录：从 FAILS、HYPS 的第几条算起，第几句（label），有没有一条过关，「卡句」打过没有
+# 卡住的句子早点放弃（2026-12-14，E10 成片第一遍配音 2 小时 16 分）。2026-11-30 换中文声音包以后缓存里 515 句（主循环）：
+# 482 句在第一轮 10 个种子里配出来，28 句在第二轮，5 句在第三轮；拆两半配出来的 0 句（39 句拆两半配出来的都是换包以前）。
+# 拼好后重配（字偏弱、成片口径）54 句：45 句第一轮、6 句第二轮、3 句第三轮——第二三轮还救得回来，没配出来就是成片旁白检查点名、流水线再跑一轮（二三十分钟），
+# 所以这两处照旧试 1 + extraRounds 轮；拆两半默认不再试（splitStuck，写 true 才拆）。
+# 音色一致重配另算：留下的那条本来就过成片检查的下限（minConsistency），重配只是想更像一点；E10 拼好后重配卡住四次，三次是它
+# （一句 7 个字的问句两次、一句十几个字的一次，各试满 30 个（后一句再拆两半 20 个）留原来那条，成片检查一句没点名），
+# 所以只试 consistencyRounds 轮（默认 1 轮 = maxTries 个），配不出来就用最像的一条、打一行提示（低于成片下限的打 [警告]、要改说法）
+SPLIT_ON = bool(voice.get("splitStuck", False))
+CONS_ROUNDS = max(1, int(voice.get("consistencyRounds", 1)))
+LIMIT = args.max_tries * (1 + voice.get("extraRounds", 0))  # 主循环一句最多试几个种子
+WATCH = {}  # 句子 → 这一次配它的记录：从 FAILS、HYPS 的第几条算起，第几句（label），最多试几个种子（limit），有没有一条过关，「卡句」打过没有
 
 
-def watch(text, label, then):
-    WATCH[text] = {"from": len(FAILS.get(text, [])), "hyp": len(HYPS.get(text, [])), "label": label, "then": then, "passed": False, "warned": False}
+def watch(text, label, then, limit=LIMIT):
+    WATCH[text] = {"from": len(FAILS.get(text, [])), "hyp": len(HYPS.get(text, [])), "label": label, "then": then, "limit": limit, "passed": False, "warned": False}
 
 
 def reject(text, seed, kind, msg):
@@ -424,9 +479,9 @@ def reject(text, seed, kind, msg):
     FAILS.setdefault(text, []).append((seed, kind, msg))
     print(f"    种子 {seed}{msg}")
     w = WATCH.get(text)
-    if w and not w["passed"] and not w["warned"] and len(FAILS[text]) - w["from"] >= (LIMIT + 1) // 2:
+    if w and not w["passed"] and not w["warned"] and len(FAILS[text]) - w["from"] >= (w["limit"] + 1) // 2:
         w["warned"] = True
-        print(f"[卡句] {w['label']}「{text.strip()}」试了 {len(FAILS[text]) - w['from']} 个种子还没有一条过关（一句先试 {LIMIT} 个、不行再拆两半配，还在接着试；"
+        print(f"[卡句] {w['label']}「{text.strip()}」试了 {len(FAILS[text]) - w['from']} 个种子还没有一条过关（一句最多试 {w['limit']} 个{'、不行再拆两半配' if SPLIT_ON else ''}，还在接着试；"
               f"{w['then']}）：{tally(text, w['from'])}{heard_as(text, w['hyp'])}")
 
 
@@ -611,9 +666,15 @@ def synth_sentence(text, seed0, R, strict=False, tone=None, again=False, last=Tr
             continue
         # 打分：离语气目标多远 + 和声音包音色差多少（同一段参考音挑出来的，语气有变化、音色不变）
         pr = prosody(audio, sr, rel)
-        if RATE.get("target") and len(re.sub(PUNCT, "", text)) >= RATE_MIN and abs(pr["artRate"] / RATE["target"] - 1) > RATE.get("takeTol", 0.08):
+        # 短句按时长区间量（voice.py 的 rate_dev：对齐器 80ms 一格，几个字的句子量出来的语速跟着格子跳）。
+        # 放宽只在不和上一句差出 maxJump 时用：相邻两句差多少照原样量，放宽出来的那一点不能变成成片检查的「忽快忽慢」、来回重配（PR #112 审查）；
+        # 和上一句差出去了就按原来的量法（第一句、对话换了人没有上一句，只看这一句）
+        rd = rate_dev(rel, RATE) if RATE.get("target") else 0.0
+        if RATE.get("target") and RATE.get("maxJump") and PREV_RATE and abs(pr["artRate"] / PREV_RATE - 1) > RATE["maxJump"]:
+            rd = max(rd, abs(pr["artRate"] / RATE["target"] - 1))
+        if RATE.get("target") and len(re.sub(PUNCT, "", text)) >= RATE_MIN and rd > RATE.get("takeTol", 0.08):
             reject(text, seed, "语速不对", f"：语速 {pr['artRate']:.2f} 字/秒，离这个声音的 {RATE['target']} 超过 {RATE.get('takeTol', 0.08):.0%}，换种子重来")
-            pool_rate.append((abs(pr["artRate"] / RATE["target"] - 1), (audio, sr, seed, note, rel, bk)))
+            pool_rate.append((rd, (audio, sr, seed, note, rel, bk)))
             continue
         # 断错了地方：没有标点却停了（「你还真猜对了……一半」），或者字拖长了（「天黑……不天黑」）。放在别的关卡后面，被它拒掉的候选别的都过了，可以当退路。
         # 样片也查：用户看样片就听得出来（2026-11-10，E04）
@@ -768,19 +829,21 @@ def stray_cached(key, sent):
     return bool(st)
 
 
-def make_take(sent, seed0, strict=False, label="", then="配不出来的话这一轮配完一起报"):
-    """配一句的完整做法（主循环、拼好后的吞字重配、音色一致重配都用它）：先按 seed0 起试一轮，不过就再试 extraRounds 轮新种子，
-    还不过就自动拆成两半配；都不行返回 None。label 是「第几句、为什么配」，then 是配不出来会怎样，试到上限一半还没过时都打在「[卡句]」那一行里"""
-    watch(sent, label, then)
+def make_take(sent, seed0, strict=False, label="", then="配不出来的话这一轮配完一起报", rounds=None):
+    """配一句的完整做法（主循环、拼好后的吞字重配、音色一致重配都用它）：先按 seed0 起试一轮，不过就再试新种子，一共 rounds 轮
+    （默认 1 + extraRounds；音色一致重配只试 consistencyRounds 轮，见 LIMIT 上面），还不过、splitStuck 开着就自动拆成两半配；都不行返回 None。
+    label 是「第几句、为什么配」，then 是配不出来会怎样，试到上限一半还没过时都打在「[卡句]」那一行里"""
+    rounds = 1 + voice.get("extraRounds", 0) if rounds is None else max(1, rounds)
+    watch(sent, label, then, rounds * args.max_tries)
     POLY_BEST.pop(sent, None)  # 「判不过里最好的一条」只在这一次 make_take 的几轮里比，不拿上一次（别的参考音、拼好后的重配）留下的
-    for r in range(1 + voice.get("extraRounds", 0)):
+    for r in range(rounds):
         try:
-            res = synth_sentence(sent, seed0 + r * args.max_tries, ref_for(sent), strict, last=r == voice.get("extraRounds", 0))
+            res = synth_sentence(sent, seed0 + r * args.max_tries, ref_for(sent), strict, last=r == rounds - 1)
             return res[:3] + ((res[3] + "；" if res[3] else "") + f"多试了 {r} 轮",) + res[4:] if r else res
         except SystemExit:
-            if r < voice.get("extraRounds", 0):
+            if r < rounds - 1:
                 print(f"  「{sent}」{args.max_tries} 次没过，换下一轮种子再试")
-    return split_synth(sent, seed0, strict=strict)
+    return split_synth(sent, seed0, strict=strict) if SPLIT_ON else None
 
 
 # 按句生成（句号、问号、叹号处断开）：每句单独自检、单独重试；句间统一留 gap 秒停顿，
@@ -960,6 +1023,8 @@ for i, sent in enumerate(sents):
     if FLOW and sent.strip() in TURN:
         PREV = {}  # 对话：上一句是别人说的，这一句重新起头，不按「和上一句接得上」挑
         after_stuck = False
+    if sent.strip() in TURN:
+        PREV_RATE = 0.0  # 成片检查的「忽快忽慢」也只比同一个人的相邻句
     if i in pre:  # 整段一起配好的，直接用
         audio, sr, seed, note, rel = pre[i]
         takes.append([audio, sr, seed, note, rel])
@@ -968,6 +1033,7 @@ for i, sent in enumerate(sents):
         after_stuck = False
         if FLOW:
             PREV = prosody(audio, sr, rel)
+        PREV_RATE = art_rate(rel)
         print(f"  第 {i + 1}/{len(sents)} 句（种子 {seed}，{len(audio) / sr:.2f}s）：{note}  {sent}")
         continue
     fb_mark = os.path.join(CACHE, cache_key(sent)) + ".fallback"
@@ -979,10 +1045,12 @@ for i, sent in enumerate(sents):
     if FAST and not args.no_cache and os.path.exists(full_key + ".wav") and os.path.exists(full_key + ".json"):
         key = full_key  # 样片：这句精配过，直接用精配的那条
     cached = not args.no_cache and os.path.exists(key + ".wav") and os.path.exists(key + ".json")
-    if cached and FLOOR and pitch_drops(*sf.read(key + ".wav", dtype="float32"), GEN_FLOOR):
+    seen_ok = cached and checked_ok(key, sent)  # 上次复查过、声音 json 检查程序都没变：沿用结论，下面这几项不再重查（见 CHECK_SIG）
+    full_checked = cached and not seen_ok  # 这一遍对 key 走了整套复查（中途判不过就不用它）；只有走完整套的才记 .checked
+    if cached and not seen_ok and FLOOR and pitch_drops(*sf.read(key + ".wav", dtype="float32"), GEN_FLOOR):
         print(f"  缓存里的「{sent}」掉嗓子，重新生成")  # 缓存是在加这项检查之前生成的，不能直接信
         cached = False
-    if cached:  # 同理：加「剪句首尾静音、对齐不到 50ms 就换种子」之前的缓存
+    if cached and not seen_ok:  # 同理：加「剪句首尾静音、对齐不到 50ms 就换种子」之前的缓存
         x_c, sr_c = sf.read(key + ".wav", dtype="float32")
         if len(x_c) - len(trim_edges(x_c, sr_c)) > 0.3 * sr_c or squashed(json.load(open(key + ".json", encoding="utf-8"))["words"]):
             print(f"  缓存里的「{sent}」句首尾静音过长或对齐有字不到 50ms，重新生成")
@@ -1016,11 +1084,12 @@ for i, sent in enumerate(sents):
             if meta_c["bak"] < GEN_BAK:
                 print(f"  缓存里的「{sent}」背景不干净（DNSMOS BAK {meta_c['bak']:.2f}），重新生成")
                 cached = False
-    if cached and stray_cached(key, sent):
+    if cached and not seen_ok and stray_cached(key, sent):
         cached = False
     if FAST and not cached:
         key = os.path.join(CACHE, cache_key(sent))  # 精配那条没过复查：快配写进快配的缓存，绝不覆盖精配的
         cached = not args.no_cache and os.path.exists(key + ".wav") and os.path.exists(key + ".json")
+        full_checked = False  # 退回来的这一条这一遍只查了断句，不记「查过」（以后精配那条不在了，它要从头查）
         if cached and stray_cached(key, sent):
             cached = False
     if cached:
@@ -1030,6 +1099,10 @@ for i, sent in enumerate(sents):
         n_cached += 1
         if sent not in POLY_SKIP:
             poly_mark(key + ".json")  # 走到这里，多音字这一关判过了（或以前判过）：记下，读法不变就不再打分
+        # 多音字记号写进 json 以后再记指纹。多音字这一遍没判成的（POLY_SKIP：对不上逐字时间、参照分不开）不记：
+        # 记了下一遍就跳过多音字、给它补上「判过」的记号，「单听确认」从报告里消失（PR #112 审查）；不记就每遍照旧重判、照旧列出
+        if full_checked and sent not in POLY_SKIP:
+            mark_checked(key, sent)
         if not FAST and POLY_FALLBACK in (meta.get("note") or ""):  # 上次没判过、用了最像的一条：每次都列出来，等人单听
             POLY_LOG.append({"kind": "没判过、用最像的一条（单听确认）", "text": sent, "cached": True, **({"ctx": meta["polyCtx"]} if meta.get("polyCtx") else {})})
     else:
@@ -1048,7 +1121,7 @@ for i, sent in enumerate(sents):
             except SystemExit:
                 res = None
         if not res:
-            # 试满都没过、拆成两半也不行：不当场中断，记下来接着配后面的句子，全部配完一次列出（见下面的卡句清单）
+            # 试满都没过（splitStuck 开着时拆成两半也不行）：不当场中断，记下来接着配后面的句子，全部配完一次列出（见下面的卡句清单）
             if sent not in stuck_at:
                 note_misheard(sent)
             stuck_at.setdefault(sent, []).append(i)
@@ -1079,15 +1152,19 @@ for i, sent in enumerate(sents):
             note = (note + "；" if note else "") + "上一句没配出来，这一句不进缓存，改完重跑时对着新的上一句重挑"
         else:
             sf.write(key + ".wav", audio, sr)
-            json.dump({"text": sent, "seed": seed, "note": note, "words": rel, **({"bak": round(bk, 3)} if bk is not None else {}), **({"poly": POLY_SIG_LIGHT if FAST else POLY_SIG} if POLY_SIG and (sent, seed) in POLY_OK else {}),
-                       **({"flatFallback": MAX_FLAT} if FLAT_FALLBACK in (note or "") else {}), **({"strayFallback": True} if STRAY_FALLBACK in (note or "") else {}),
-                       **({"polyCtx": next((q["ctx"] for q in reversed(POLY_LOG) if q["text"] == sent and q["kind"].startswith("没判过")), [])} if POLY_FALLBACK in (note or "") else {})}, open(key + ".json", "w", encoding="utf-8"), ensure_ascii=False)
+            json.dump(take_meta(sent, seed, note, rel, bk), open(key + ".json", "w", encoding="utf-8"), ensure_ascii=False)
     after_stuck = False
     takes.append([audio, sr, seed, note, rel])
     if FLOW:  # 下一句挑候选时要和这一句接得上
         PREV = prosody(audio, sr, rel)
+    PREV_RATE = art_rate(rel)
     mood = mood_of.get(sent.strip())
     print(f"  第 {i + 1}/{len(sents)} 句（{('情绪「' + mood + '」，') if mood else ''}种子 {seed}，{len(audio) / sr:.2f}s，{time.time() - t0:.1f}s）{('：' + note) if note else ''}  {sent}")
+
+
+def prev_rate(i):
+    """拼好后重配第 i 句时它前面那一句的语速（短句放宽要和它比 maxJump）；第一句、对话换了人没有上一句"""
+    return art_rate(takes[i - 1][4]) if i and sents[i].strip() not in TURN else 0.0
 
 
 def why_stuck(sent, since=0, hyp=0):
@@ -1096,7 +1173,7 @@ def why_stuck(sent, since=0, hyp=0):
     if sent in SPLIT_STUCK:
         half = SPLIT_STUCK[sent]
         return why + f"；拆成两半，「{half}」这一半也没过" + (f"（{tally(half)}{heard_as(half)}）" if tally(half) else "")
-    return why + "；句子里没有能拆成两半的逗号"
+    return why + ("；句子里没有能拆成两半的逗号" if SPLIT_ON else "；没拆两半配（splitStuck 没开：换中文声音包以后拆两半没救回过一句）")
 
 
 def stuck_row(sent, index, since=0, hyp=0, **extra):
@@ -1175,17 +1252,23 @@ def cap_pauses(audio, sr_, rel, lead=None, tail=None):
 
 
 def assemble():
-    """各句之间留 gap 秒拼成整段；返回整段、逐字时间、每句起止"""
-    pieces, words, spans, t = [], [], [], 0.0
+    """各句之间留 gap 秒拼成整段；返回整段、逐字时间、每句起止。每句另带 i0、i1（这一句在整段里的采样号）和 rel（这一句自己的逐字时间），
+    拼好后的检查按句切时用它们（切得和这一句的声音分毫不差，没变的句子每次切出来都一样，检查结论能沿用）。
+    i0、i1 也写进 timing.json（旁白检查照它切句，见 speech_check.py 的 exact_span），rel 写之前去掉。
+    逐字时间按「句子起点取到毫秒 + 这个字在句内的时刻」记：一句前面的句子变长变短，这一句的字相对句子起点的时刻照样一模一样
+    （原来按整段时刻取到毫秒，挪了位置的句子差一毫秒上下，按句切出来的东西对不上上次）"""
+    pieces, words, spans, t, n0 = [], [], [], 0.0, 0
     for i, (sent, (audio, sr_, _, _, rel)) in enumerate(zip(sents, takes)):
         if MAX_PAUSE or JOIN_PAUSE:
             audio, rel = cap_pauses(audio, sr_, rel, lead=JOIN_PAUSE / 2 if JOIN_PAUSE and (i - 1) in joined else None,
                                     tail=JOIN_PAUSE / 2 if JOIN_PAUSE and i in joined else None)
-        spans.append({"text": sent, "start": round(t, 3), "end": round(t + len(audio) / sr_, 3)})  # 这一句配音在整段里的起止：旁白检查按句量掉嗓子，和逐句自检用同一段声音
-        words.extend({"text": w["text"], "start": round(w["start"] + t, 3), "end": round(w["end"] + t, 3), "sent": i} for w in rel)
+        piece = soften_edges(finish(audio, sr_), sr_)  # 每条两头淡入淡出：不管在哪儿剪开过，接进来都不咔
+        spans.append({"text": sent, "start": round(t, 3), "end": round(t + len(audio) / sr_, 3), "i0": n0, "i1": n0 + len(piece), "rel": rel})  # 这一句配音在整段里的起止：旁白检查按句量掉嗓子，和逐句自检用同一段声音
+        words.extend({"text": w["text"], "start": round(round(t, 3) + w["start"], 3), "end": round(round(t, 3) + w["end"], 3), "sent": i} for w in rel)
         gap = np.zeros(int(args.gap * sr_) if i < len(sents) - 1 and i not in joined else 0, dtype=np.float32)  # 同一段一起配的句子之间，停顿已经在声音里
-        pieces += [soften_edges(finish(audio, sr_), sr_), gap]  # 每条两头淡入淡出：不管在哪儿剪开过，接进来都不咔
+        pieces += [piece, gap]
         t += (len(audio) + len(gap)) / sr_
+        n0 += len(piece) + len(gap)
     return np.concatenate(pieces), words, spans
 
 
@@ -1224,6 +1307,7 @@ while True:
     for i in todo:
         print(f"  拼好后第 {i + 1} 句有字偏弱（{what(i)}），换下一个种子重配")
         weak_tried[i] = {"n": weak_tried.get(i, {}).get("n", 0) + 1, "seed": None, "from": len(FAILS.get(sents[i], [])), "hyp": len(HYPS.get(sents[i], []))}
+        PREV_RATE = prev_rate(i)
         res = make_take(sents[i], takes[i][2] + 1, strict=True, label=f"第 {i + 1}/{len(sents)} 句（拼好后有字偏弱，第 {weak_tried[i]['n']} 次换种子重配）",
                         then="配不出来就不再重配，整段查完报 [错误]、停下")
         if not res:
@@ -1234,7 +1318,7 @@ while True:
         joined.discard(i); joined.discard(i - 1)  # 单独重配了，前后按句间停顿拼
         key = os.path.join(CACHE, cache_key(sents[i]))
         sf.write(key + ".wav", audio, sr)
-        json.dump({"text": sents[i], "seed": seed, "note": note, "words": rel, **({"bak": round(bk, 3)} if bk is not None else {})}, open(key + ".json", "w", encoding="utf-8"), ensure_ascii=False)
+        json.dump(take_meta(sents[i], seed, note, rel, bk), open(key + ".json", "w", encoding="utf-8"), ensure_ascii=False)
         # 以后这一句用单独配的这条，不再从整段里切（和下面「拼好后按成片口径查」一样）。原来没写：整段切出来的句子字偏弱、单独重配好了，
         # 下次跑又从整段里切、又偏弱、又重配，句子全走缓存也每次多花一两分钟（E09 成片两句，跑一次重配一次）
         open(key + ".nochunk", "w").write("拼好后字偏弱，单独重配")
@@ -1243,26 +1327,54 @@ while True:
 # 也查成片旁白检查要查的其余几项（掉嗓子用成片的下限、每句回声）：E02 v4 有一句生成时过了、拼好后掉嗓子 139Hz，一句回声 122ms
 phase("拼好后查字偏弱、重配")
 FINAL_ECHO = 0 if FAST else voice.get("maxEcho", 0)
+# 拼好后的检查结论按声音内容记下来（<输出前缀>.asmcheck.json，2026-12-14）：每句按它在整段里的采样号切出来，切出来的声音、逐字时间和检查程序（CHECK_SIG）
+# 都没变就沿用上次的结论；整段的破音按整段的内容记。原来每轮（重配一句也是）整段 168 句从头量一遍，一次二十秒上下，句子全走缓存时每遍两三次
+ASM_PATH = args.out + ".asmcheck.json"
+try:
+    ASM_MEMO = {} if args.no_cache else json.load(open(ASM_PATH, encoding="utf-8"))
+except (OSError, ValueError):
+    ASM_MEMO = {}
+asm_key = lambda *parts: hashlib.sha1(CHECK_SIG.encode() + b"|".join(q if isinstance(q, bytes) else str(q).encode() for q in parts)).hexdigest()
+
+
 def assembled_defects(full, spans, words):
     bad = {}
-    for t_, j in (pitch_breaks(full, sr) if NO_BREAKS else []):
-        for k, sp in enumerate(spans):
-            if sp["start"] - 0.05 <= t_ <= sp["end"] + 0.05:
-                bad.setdefault(k, []).append(f"破音 {t_:.2f}s")
+    if NO_BREAKS:
+        kb = asm_key("breaks", sr, full.tobytes())
+        ASM_MEMO[kb] = ASM_MEMO.pop(kb) if kb in ASM_MEMO else [[float(t_), float(j)] for t_, j in pitch_breaks(full, sr)]  # 用过的挪到最后，清旧的时留着
+        for t_, j in ASM_MEMO[kb]:
+            for k, sp in enumerate(spans):
+                if sp["start"] - 0.05 <= t_ <= sp["end"] + 0.05:
+                    bad.setdefault(k, []).append(f"破音 {t_:.2f}s")
     for k, sp in enumerate(spans):
-        seg = full[int(sp["start"] * sr):int(sp["end"] * sr)]
-        if FLOOR and pitch_drops(seg, sr, FLOOR):
-            bad.setdefault(k, []).append("掉嗓子")
-        ws_k = [w for w in words if w["sent"] == k]
-        if (he := hard_edges(seg, sr)):
-            bad.setdefault(k, []).append("硬切 " + "、".join(f"{a}{t:.2f}s" for a, t, _ in he))
-        if RATE.get("target") and sum(len(w["text"]) for w in ws_k) >= RATE_MIN and abs(art_rate(ws_k) / RATE["target"] - 1) > RATE.get("maxDev", 0.10):
-            bad.setdefault(k, []).append(f"语速 {art_rate(ws_k):.2f} 字/秒（目标 {RATE['target']}，最多差 {RATE.get('maxDev', 0.10):.0%}）")
-        if FINAL_ECHO:
-            ws = [dict(w, start=w["start"] - sp["start"], end=w["end"] - sp["start"]) for w in words if w["sent"] == k]
-            if (ec := echo_ms(seg, sr, pause_points(ws))) > FINAL_ECHO:
-                bad.setdefault(k, []).append(f"回声 {ec:.0f}ms")
+        seg, rel = full[sp["i0"]:sp["i1"]], sp["rel"]
+        ks = asm_key("sent", sr, seg.tobytes(), json.dumps(rel, ensure_ascii=False))
+        if ks in ASM_MEMO:
+            ASM_MEMO[ks] = ASM_MEMO.pop(ks)
+        else:
+            d = []
+            if FLOOR and pitch_drops(seg, sr, FLOOR):
+                d.append("掉嗓子")
+            if (he := hard_edges(seg, sr)):
+                d.append("硬切 " + "、".join(f"{a}{t:.2f}s" for a, t, _ in he))
+            if RATE.get("target") and sum(len(w["text"]) for w in rel) >= RATE_MIN and rate_dev(rel, RATE) > RATE.get("maxDev", 0.10):  # 短句按时长区间量（voice.py 的 rate_dev）
+                d.append(f"语速 {art_rate(rel):.2f} 字/秒（目标 {RATE['target']}，最多差 {RATE.get('maxDev', 0.10):.0%}）")
+            if FINAL_ECHO and (ec := echo_ms(seg, sr, pause_points(rel))) > FINAL_ECHO:
+                d.append(f"回声 {ec:.0f}ms")
+            ASM_MEMO[ks] = d
+        if ASM_MEMO[ks]:
+            bad.setdefault(k, []).extend(ASM_MEMO[ks])
     return bad
+
+
+def save_asm_memo():
+    try:
+        keep = dict(list(ASM_MEMO.items())[-3000:])
+        with open(ASM_PATH + ".tmp", "w", encoding="utf-8") as f_:
+            json.dump(keep, f_, ensure_ascii=False)
+        os.replace(ASM_PATH + ".tmp", ASM_PATH)
+    except OSError as e:
+        print(f"  [警告] 拼好后检查的结论没记成：{e!r}")
 if NO_BREAKS or FLOOR or FINAL_ECHO or RATE.get("target"):
     # 换种子也配不出来的句子记下来（.postfail，连同当时那条的种子），以后留原来那条、不再重试：种子是确定的，再试也是同样几十条都不过。
     # 原来每跑一次都对它试满几十个种子，一轮里三轮还各试一遍（E02 父子对话样稿「一开始，旋钮是随便拧的。」，主讲配音每次多花几分钟）
@@ -1275,12 +1387,16 @@ if NO_BREAKS or FLOOR or FINAL_ECHO or RATE.get("target"):
         bad = sorted(i for i in defects if i not in gave_up and revoiced.get(i, 0) < REVOICE_MAX)
         if not bad:
             for i in sorted(defects):  # 换种子配不出来、或者重配满了还有的：报出来，留这一条
+                w_ = WATCH.get(sents[i]) if i in revoiced else None  # 这一次跑重配过的才有每个种子的原因（.postfail 是以前跑留下的）
                 print(f"[警告] 拼好后第 {i + 1}/{len(sents)} 句{'、'.join(defects[i])}："
-                      + ("换种子配不出全部关卡都过的一条" if i in gave_up else f"换种子重配了 {revoiced[i]} 次还是这样") + f"，留这一条，成片旁白检查会点名、流水线自动换种子再配（{sents[i].strip()}）")
+                      + ("换种子配不出全部关卡都过的一条" + (f"（试了 {len(FAILS.get(sents[i], [])) - w_['from']} 个：{tally(sents[i], w_['from'])}）" if w_ else "") if i in gave_up
+                         else f"换种子重配了 {revoiced[i]} 次还是这样")
+                      + f"，留这一条，成片旁白检查会点名、流水线自动换种子再配；老配不出来多半要改说法（{sents[i].strip()}）")
             break
         for i in bad:
             revoiced[i] = revoiced.get(i, 0) + 1
             print(f"  拼好后第 {i + 1} 句{'、'.join(defects[i])}，单独换种子重配：{sents[i]}")
+            PREV_RATE = prev_rate(i)
             res = make_take(sents[i], takes[i][2] + 1, strict=True, label=f"第 {i + 1}/{len(sents)} 句（拼好后{'、'.join(d.split(' ')[0] for d in defects[i])}，第 {revoiced[i]} 次换种子重配）",
                             then="配不出来就留原来那条，以后不再重配")
             if not res:
@@ -1293,9 +1409,10 @@ if NO_BREAKS or FLOOR or FINAL_ECHO or RATE.get("target"):
             joined.discard(i); joined.discard(i - 1)
             key = os.path.join(CACHE, cache_key(sents[i]))
             sf.write(key + ".wav", audio, sr)
-            json.dump({"text": sents[i], "seed": seed, "note": note, "words": rel}, open(key + ".json", "w", encoding="utf-8"), ensure_ascii=False)
+            json.dump(take_meta(sents[i], seed, note, rel, bk), open(key + ".json", "w", encoding="utf-8"), ensure_ascii=False)
             open(key + ".nochunk", "w").write("拼好后查出问题，单独重配")  # 以后这一句不再从整段里切
             pre.pop(i, None)
+    save_asm_memo()
 
 # 每句都是同一个人：按句生成时每句是单独采样的，音色会一句一句地飘，听着像几个人你一句我一句（用户听 E01 v15）。
 # 每句的说话人嵌入和整集的平均比，低于 takeMinConsistency 的句子换下一个种子重配，每句最多 REVOICE_MAX 次、配不出来的不再重配（见上面）；还不够就留最像的那条
@@ -1308,6 +1425,7 @@ if MIN_CONS:
     meta_of = lambda i: (lambda k: json.load(open(k, encoding="utf-8")) if os.path.exists(k) else {})(os.path.join(CACHE, cache_key(sents[i])) + ".json")
     settled = {i for i in range(len(sents)) if meta_of(i).get("consChecked")}
     tried = {}  # 句号 → 为音色一致重配了几次
+    take_bak = {}  # (句号, 种子) → 重配那条的 DNSMOS 背景分（写缓存时带上）
     while True:
         for i, tk in enumerate(takes):
             if embs[i] is None:
@@ -1323,12 +1441,14 @@ if MIN_CONS:
         for i in bad:
             print(f"  第 {i + 1} 句音色和整集不太像（{cos[i]:.3f}，要 ≥{MIN_CONS}），换下一个种子重配：{sents[i]}")
             tried[i] = tried.get(i, 0) + 1
+            PREV_RATE = prev_rate(i)
             res = make_take(sents[i], takes[i][2] + 1, strict=True, label=f"第 {i + 1}/{len(sents)} 句（音色和整集不太像，第 {tried[i]} 次换种子重配）",
-                            then="配不出来就留原来那条，以后不再重配")
+                            then="配不出来就用最像的一条，以后不再重配", rounds=CONS_ROUNDS)
             if not res:
                 settled.add(i)  # 全部关卡都过的一条都没有：再试也是从同一个种子起，不再试，留原来那条
-                print(f"    第 {i + 1} 句换种子没配出全部关卡都过的，留原来那条"); continue
+                print(f"    第 {i + 1} 句换了 {CONS_ROUNDS * args.max_tries} 个种子没配出全部关卡都过的（{tally(sents[i], WATCH[sents[i]]['from'])}），不再试，用最像的一条"); continue
             audio, sr, seed, note, rel, bk = res
+            take_bak[(i, seed)] = bk
             takes[i] = [audio, sr, seed, note, rel]; embs[i] = None
             joined.discard(i); joined.discard(i - 1)
     final = list(cos)
@@ -1337,6 +1457,13 @@ if MIN_CONS:
             takes[i] = best_c[i][1]; final[i] = best_c[i][0]
             joined.discard(i); joined.discard(i - 1)
             print(f"  第 {i + 1} 句重配后仍不到 {MIN_CONS}，用最像的一条（{best_c[i][0]:.3f}）")
+    # 用最像的一条：还在成片检查的下限（minConsistency）以上就不用管；低于下限的成片旁白检查会点名，这句老配不像，多半要改说法（短句、拗口的说法嵌入最抖）
+    for i in sorted(tried):
+        if final[i] < voice.get("minConsistency", 0):
+            print(f"[警告] 第 {i + 1}/{len(sents)} 句音色和整集不太像：换种子重配 {tried[i]} 次，最像的一条 {final[i]:.3f}，低于成片旁白检查的下限 {voice['minConsistency']}，"
+                  f"成片检查会点名；换种子多半也配不像，改个说法（加几个字、换个说法）再配：「{sents[i].strip()}」")
+        elif final[i] < MIN_CONS:
+            print(f"    第 {i + 1} 句用最像的一条（{final[i]:.3f}），过成片旁白检查的下限 {voice.get('minConsistency', 0)}，不用改")
     for i, tk in enumerate(takes):
         key = os.path.join(CACHE, cache_key(sents[i]))
         meta = json.load(open(key + ".json", encoding="utf-8")) if os.path.exists(key + ".json") else {}
@@ -1346,7 +1473,8 @@ if MIN_CONS:
             if i in pre and pre[i][0] is not tk[0] and (pre[i][2], pre[i][3]) != (tk[2], tk[3]):
                 # 留下的不是整段切出来的那条：以后用单独配的这条（同上，原来下次又从整段里切，consChecked 记在这一句上，整段那条却照用）
                 open(key + ".nochunk", "w").write("音色和整集不太像，单独重配")
-            json.dump({**meta, "text": sents[i], "seed": tk[2], "note": tk[3], "words": tk[4], **({"consChecked": True} if i in tried else {})},
+            # 种子没变（留了原来那条）就只加 consChecked，别的记号原样留着；换了新的一条按 take_meta 写全（原来只写了声音和逐字时间，note 还会被「缓存」盖掉）
+            json.dump({**(meta or take_meta(sents[i], tk[2], tk[3], tk[4], take_bak.get((i, tk[2])))), **({"consChecked": True} if i in tried else {})},
                       open(key + ".json", "w", encoding="utf-8"), ensure_ascii=False)
     full, words, spans = assemble()
     print(f"  每句音色和整集平均的相似度（换回最像的之后，按换之前的整集平均估）：最低 {min(final):.3f}，中位 {np.median(final):.3f}")
@@ -1411,7 +1539,7 @@ c_all = cer(_ref_all, hsyl(asr_long(args.out + ".wav", spans)))
 # 逐句都过了还是整段失败，重跑也不会变。短的整段至少容一个音节
 phase("整段回转识别")
 C_ALL_MAX = max(0.005, 1.0 / max(1, len(_ref_all)) + 1e-9)
-json.dump({"source": f"qwen3-tts-1.7b-base clone 按句生成 gap={args.gap}s + qwen3-forcedaligner", "text": args.text, "ref_text": ref_text, "words": words, "sentences": spans},
+json.dump({"source": f"qwen3-tts-1.7b-base clone 按句生成 gap={args.gap}s + qwen3-forcedaligner", "text": args.text, "ref_text": ref_text, "words": words, "sr": sr, "sentences": [{k: v for k, v in sp.items() if k != "rel"} for sp in spans]},
           open(args.out + ".timing.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 # 逐句都已是 0；整段长了识别偶尔差一两个音节（E01 v15 670 个音节里差 1 个），放到 0.5%（短的整段至少容一个音节，见上面 C_ALL_MAX），成片的总混可懂度另有 2% 的关卡
 if c_all > C_ALL_MAX and FAST:

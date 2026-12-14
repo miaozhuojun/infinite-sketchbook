@@ -106,6 +106,7 @@ if FAST:  # 样片：只留念对、对齐、时长合理、没有掉音这几�
     FLOOR = GEN_FLOOR = GEN_BAK = MAX_FLAT = MAX_ECHO = 0
     NO_BREAKS, RATE, CANDS, FLOW = False, {}, 1, None
 PREV = {}
+PREV_RATE = 0.0  # 上一句选定那条的语速（字/秒）：短句放宽要和它比 maxJump，FLOW 开没开都记（对话换了人清零）
 if GEN_BAK:
     from dnsmos import score as dnsmos_score
     bak_of = lambda a, r: dnsmos_score(a, r)[0][1]
@@ -667,9 +668,9 @@ def synth_sentence(text, seed0, R, strict=False, tone=None, again=False, last=Tr
         pr = prosody(audio, sr, rel)
         # 短句按时长区间量（voice.py 的 rate_dev：对齐器 80ms 一格，几个字的句子量出来的语速跟着格子跳）。
         # 放宽只在不和上一句差出 maxJump 时用：相邻两句差多少照原样量，放宽出来的那一点不能变成成片检查的「忽快忽慢」、来回重配（PR #112 审查）；
-        # 上一句不知道（第一句、对话换了人、FLOW 没开）或差出去了，就按原来的量法
+        # 和上一句差出去了就按原来的量法（第一句、对话换了人没有上一句，只看这一句）
         rd = rate_dev(rel, RATE) if RATE.get("target") else 0.0
-        if RATE.get("maxJump") and PREV.get("artRate") and abs(pr["artRate"] / PREV["artRate"] - 1) > RATE["maxJump"]:
+        if RATE.get("target") and RATE.get("maxJump") and PREV_RATE and abs(pr["artRate"] / PREV_RATE - 1) > RATE["maxJump"]:
             rd = max(rd, abs(pr["artRate"] / RATE["target"] - 1))
         if RATE.get("target") and len(re.sub(PUNCT, "", text)) >= RATE_MIN and rd > RATE.get("takeTol", 0.08):
             reject(text, seed, "语速不对", f"：语速 {pr['artRate']:.2f} 字/秒，离这个声音的 {RATE['target']} 超过 {RATE.get('takeTol', 0.08):.0%}，换种子重来")
@@ -1022,6 +1023,8 @@ for i, sent in enumerate(sents):
     if FLOW and sent.strip() in TURN:
         PREV = {}  # 对话：上一句是别人说的，这一句重新起头，不按「和上一句接得上」挑
         after_stuck = False
+    if sent.strip() in TURN:
+        PREV_RATE = 0.0  # 成片检查的「忽快忽慢」也只比同一个人的相邻句
     if i in pre:  # 整段一起配好的，直接用
         audio, sr, seed, note, rel = pre[i]
         takes.append([audio, sr, seed, note, rel])
@@ -1030,6 +1033,7 @@ for i, sent in enumerate(sents):
         after_stuck = False
         if FLOW:
             PREV = prosody(audio, sr, rel)
+        PREV_RATE = art_rate(rel)
         print(f"  第 {i + 1}/{len(sents)} 句（种子 {seed}，{len(audio) / sr:.2f}s）：{note}  {sent}")
         continue
     fb_mark = os.path.join(CACHE, cache_key(sent)) + ".fallback"
@@ -1153,8 +1157,14 @@ for i, sent in enumerate(sents):
     takes.append([audio, sr, seed, note, rel])
     if FLOW:  # 下一句挑候选时要和这一句接得上
         PREV = prosody(audio, sr, rel)
+    PREV_RATE = art_rate(rel)
     mood = mood_of.get(sent.strip())
     print(f"  第 {i + 1}/{len(sents)} 句（{('情绪「' + mood + '」，') if mood else ''}种子 {seed}，{len(audio) / sr:.2f}s，{time.time() - t0:.1f}s）{('：' + note) if note else ''}  {sent}")
+
+
+def prev_rate(i):
+    """拼好后重配第 i 句时它前面那一句的语速（短句放宽要和它比 maxJump）；第一句、对话换了人没有上一句"""
+    return art_rate(takes[i - 1][4]) if i and sents[i].strip() not in TURN else 0.0
 
 
 def why_stuck(sent, since=0, hyp=0):
@@ -1297,6 +1307,7 @@ while True:
     for i in todo:
         print(f"  拼好后第 {i + 1} 句有字偏弱（{what(i)}），换下一个种子重配")
         weak_tried[i] = {"n": weak_tried.get(i, {}).get("n", 0) + 1, "seed": None, "from": len(FAILS.get(sents[i], [])), "hyp": len(HYPS.get(sents[i], []))}
+        PREV_RATE = prev_rate(i)
         res = make_take(sents[i], takes[i][2] + 1, strict=True, label=f"第 {i + 1}/{len(sents)} 句（拼好后有字偏弱，第 {weak_tried[i]['n']} 次换种子重配）",
                         then="配不出来就不再重配，整段查完报 [错误]、停下")
         if not res:
@@ -1385,6 +1396,7 @@ if NO_BREAKS or FLOOR or FINAL_ECHO or RATE.get("target"):
         for i in bad:
             revoiced[i] = revoiced.get(i, 0) + 1
             print(f"  拼好后第 {i + 1} 句{'、'.join(defects[i])}，单独换种子重配：{sents[i]}")
+            PREV_RATE = prev_rate(i)
             res = make_take(sents[i], takes[i][2] + 1, strict=True, label=f"第 {i + 1}/{len(sents)} 句（拼好后{'、'.join(d.split(' ')[0] for d in defects[i])}，第 {revoiced[i]} 次换种子重配）",
                             then="配不出来就留原来那条，以后不再重配")
             if not res:
@@ -1429,6 +1441,7 @@ if MIN_CONS:
         for i in bad:
             print(f"  第 {i + 1} 句音色和整集不太像（{cos[i]:.3f}，要 ≥{MIN_CONS}），换下一个种子重配：{sents[i]}")
             tried[i] = tried.get(i, 0) + 1
+            PREV_RATE = prev_rate(i)
             res = make_take(sents[i], takes[i][2] + 1, strict=True, label=f"第 {i + 1}/{len(sents)} 句（音色和整集不太像，第 {tried[i]} 次换种子重配）",
                             then="配不出来就用最像的一条，以后不再重配", rounds=CONS_ROUNDS)
             if not res:

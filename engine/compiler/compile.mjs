@@ -918,6 +918,13 @@ phrases.forEach((p, pi) => {
   // 顿悟后至少停留：推近到位后 hold 秒，且这句说完后 holdAfter 秒，才离开
   const prev = camera[camera.length - 1];
   const holdUntil = focusCam[pi - 1] ? Math.max(prev.t1 + AHA.hold, report.phrases[pi - 1].audioEnd + AHA.holdAfter) : -Infinity;
+  // 换节飞行的镜头和笔同起同落；顿悟后要先停够（holdUntil），镜头比笔晚起飞，这一段就短了。排笔时飞行时长按缩放限速算过（flyDur 的 camZoom），
+  // 这里镜头被压短到不够缩放时，到位时刻往后挪，比笔晚一点到（普通取景本来就在第一笔后才到位），缩放照样每秒不超过 motion.maxZoomRate 倍（审 #113）
+  const flyCam = (fly, focus, chapterMove) => {
+    const t0 = Math.max(fly.t0, holdUntil);
+    pushMove(t0, Math.max(fly.t1, t0 + zoomSecs(prev.to.z, targetCam[pi].z, M.maxZoomRate) + 0.02), targetCam[pi], focus);
+    if (chapterMove) newChapter.add(camera[camera.length - 1]);
+  };
   if (focusCam[pi]) {
     const cues = report.actions.filter((x) => x.phrase === pi).map((x) => x.cue);
     const cue = cues.length ? Math.min(...cues) : report.phrases[pi].at;
@@ -928,7 +935,7 @@ phrases.forEach((p, pi) => {
     // 按推近只走 AHA.moveDur 秒时，E02 v4 进第 5 节 1.3 秒平移约 2500px，机器 0.4 秒就出画，之后对着空纸等笔飞到 1.6 秒（审片）
     // 笔这句在换节飞（换节、回看之后、回看时退场后飞回来）就和它同起同落：认笔轨迹上的标记，判断只留在排笔那一处
     const fly = penTrack.find((m) => m.chapter && m.phrase === pi) ?? ((p.chapter || p.block || phrases[pi - 1]?.revisit?.length) && penTrack.find((m) => m.chapter && Math.abs(m.t1 - first.t0) < 0.02));
-    if (fly && fly.t1 - Math.max(fly.t0, holdUntil) > 0.3) { pushMove(Math.max(fly.t0, holdUntil), fly.t1, tc, focusIds); newChapter.add(camera[camera.length - 1]); }
+    if (fly && fly.t1 - Math.max(fly.t0, holdUntil) > 0.3) flyCam(fly, focusIds, true);
     else {
       const t0 = Math.max(Math.min(cue - AHA.lead, first.t0) - AHA.moveDur, holdUntil, prevDraw);
       pushMove(t0, t0 + AHA.moveDur, tc, focusIds);
@@ -940,7 +947,7 @@ phrases.forEach((p, pi) => {
     const lead = focusCam[pi - 1] ? M.cameraMove[0] + M.cameraMove[1] : M.cameraMove[0];
     // 笔这句在换节飞（换节、回看之后、回看时退场后飞回来）就和它同起同落：认笔轨迹上的标记，判断只留在排笔那一处
     const fly = penTrack.find((m) => m.chapter && m.phrase === pi) ?? ((p.chapter || p.block || phrases[pi - 1]?.revisit?.length) && penTrack.find((m) => m.chapter && Math.abs(m.t1 - first.t0) < 0.02));
-    if (fly && fly.t1 - Math.max(fly.t0, holdUntil) > 0.3) pushMove(Math.max(fly.t0, holdUntil), fly.t1, tc);
+    if (fly && fly.t1 - Math.max(fly.t0, holdUntil) > 0.3) flyCam(fly);
     else if (tc.overview) {
       // 全景：连着几句都是 overview 时只走一次——从第一句开头起，一直在动、不在中途停，到最后一句说完时拉到整张纸。
       // 风格里写了 overviewMaxSec 时最多走这么久，落在这段时间里最后一句说完的地方，之后停在整张纸上（用户看 E01 v17：39 秒拉完稍慢）

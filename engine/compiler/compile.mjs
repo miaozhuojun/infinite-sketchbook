@@ -13,7 +13,7 @@ import { loadClip } from './clips.mjs';
 import { changeIssues } from './change_check.mjs';
 import { makeKit, samplePts, offsetPath, translatePath, r2, dist } from '../library/kit.mjs';
 import { validateBeats, loadStyle, gateLevel, strip, breakLines, styleSubset } from './validate.mjs';
-const { stickerOutline, flightTip, cameraAt, pastedOf } = await import('../src/timeline.ts');
+const { stickerOutline, flightTip, cameraAt, pastedOf, zoomSecs } = await import('../src/timeline.ts');
 
 const beatsPath = process.argv[2];
 const beats = JSON.parse(fs.readFileSync(beatsPath, 'utf8'));
@@ -662,7 +662,10 @@ function schedule(boost) {
       // 飞得远时按距离放慢：屏幕上不超过 flightSpeed px/s（审片 v8：回顾第一次回看 2.6 秒平移约 6500px，是普通换节的 3 倍快）
       // 距离取笔和镜头里飞得远的那个：镜头是在两个取景中心之间飞，常比笔飞得远（审片 v9：进尾卡那次镜头平均 1350–1455px/s，超过上限）
       const camFar = targetCam[pi - 1] && targetCam[pi] ? Math.hypot(targetCam[pi].x - targetCam[pi - 1].x, targetCam[pi].y - targetCam[pi - 1].y) : 0;
-      const flyDur = Math.max(M.chapterMoveMin ?? 0, (Math.max(dist(fromPos, st), camFar) * z) / (M.flightSpeed ?? V_MOVE));
+      // 缩放也按秒限速：两镜倍数差得多时飞久一点，每秒放大或缩小不超过 motion.maxZoomRate 倍（检查「镜头缩放不急」同一个算法，src/timeline.ts 的 zoomSecs）
+      // （镜头时刻取到 0.01 秒，多留 0.02 秒，免得取整后刚好超一点）
+      const camZoom = targetCam[pi - 1] && targetCam[pi] ? zoomSecs(targetCam[pi - 1].z, targetCam[pi].z, M.maxZoomRate) + 0.02 : 0;
+      const flyDur = Math.max(M.chapterMoveMin ?? 0, (Math.max(dist(fromPos, st), camFar) * z) / (M.flightSpeed ?? V_MOVE), camZoom);
       // 不早于 takeoff 起飞：飞行时长取镜头飞行和笔自己移过去里长的那个（只按 flyDur 算时，笔移得更久就会提前起飞，绕过句末约束）
       if (flight) t = Math.max(t, takeoff + Math.max(flyDur, travel));
       // 起飞后离落笔还早（提示词在句尾）：按正常时长飞到，到了先停着等，不把整句都拉成一次慢吞吞的飞行（审片 v10：回顾第一站飞了 6.3 秒）
@@ -954,8 +957,9 @@ phrases.forEach((p, pi) => {
     } else if (tc.revisit) {
       // 回看：从句子开头起移，走得和换节一样从容（距离往往有好几屏，按普通取景的 1.6 秒走会晃）；不和前后合并
       const t0 = Math.max(report.phrases[pi].at, holdUntil);
+      // 缩放也按秒限速，每秒不超过 motion.maxZoomRate 倍（E10 v1：片尾回顾从全景 0.10 回到 1.09 只走 3.5 秒，每秒推近 2 倍）
       const from = camera[camera.length - 1].to, far = Math.hypot(tc.x - from.x, tc.y - from.y) * Math.max(tc.z, from.z);
-      pushMove(t0, t0 + Math.max(M.cameraMove[0] + M.cameraMove[1], M.chapterMoveMin ?? 0, far / (M.flightSpeed ?? V_MOVE)), tc);
+      pushMove(t0, t0 + Math.max(M.cameraMove[0] + M.cameraMove[1], M.chapterMoveMin ?? 0, far / (M.flightSpeed ?? V_MOVE), zoomSecs(from.z, tc.z, M.maxZoomRate) + 0.02), tc);
       newChapter.add(camera[camera.length - 1]);
     } else { const t0 = Math.max(first.t0 - lead, holdUntil); pushMove(t0, t0 + M.cameraMove[0] + M.cameraMove[1], tc); }
     if ((p.chapter || p.block) && camera.length > 1) newChapter.add(camera[camera.length - 1]);

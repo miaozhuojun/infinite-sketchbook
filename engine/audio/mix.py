@@ -264,9 +264,15 @@ for (a0, b0), (a1, b1) in zip(clips, clips[1:]):
     if a1 - b0 < hold:
         duck_db[int(b0 * SR):int(a1 * SR)] = AU["duckDb"]
 k = int(0.25 * SR)
+duck_raw = duck_db
 duck_db = uniform_filter1d(duck_db, k, mode="constant")  # 0.25 秒滑动平均（和 np.convolve 同结果，快几百倍：原来一个画幅要 42 秒）
 music *= 10 ** (duck_db / 20)
-foley_duck = 10 ** (duck_db * AU["foleyDuck"] / 20)  # 说话时书写声也让一让（约 -6dB）
+# 说话时书写声也让一让：压低 foleyDuck 倍的 duckDb，开口前就压到位（foleyLead），每次开口那一小段再多压一点（foleyOnset）；做法和来由见 ducking.py
+from ducking import foley_db
+foley_db_, n_on = foley_db(voice, duck_raw, AU, SR)
+foley_duck = 10 ** (foley_db_ / 20)
+if n_on:
+    print(f"书写声：说话时压低 {np.median(foley_db_[duck_raw < 0]):.1f}dB，{n_on} 次开口各再压 {float(AU['foleyOnset']['db']):.0f}dB（{float(AU['foleyOnset']['sec']):.2f} 秒）")
 
 
 # ---------- 顿悟点音效：灯亮时一声轻"叮" ----------

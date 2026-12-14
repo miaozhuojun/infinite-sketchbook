@@ -25,6 +25,7 @@ root = Path(sys.argv[2]) if len(sys.argv) > 2 else tl_path.parent.parent
 tl = json.loads(tl_path.read_text())
 beats = json.loads((root / "data" / f"{tl.get('beatsId', tl['id'])}.beats.json").read_text())
 fails = []
+LATER = []  # 后台线程还在算的检查（0d 背景分），最后判
 
 
 def check(name, ok, detail):
@@ -42,11 +43,79 @@ def db(seg):
     return 20 * np.log10(np.sqrt((seg ** 2).mean()) + 1e-12) if len(seg) else -240.0
 
 
+# 慢的几项按输入内容记下结论（build/speech_check.cache.json，2026-12-14）。E10 成片一次旁白检查 5 分钟上下，其中整条配音的背景分（0d，DNSMOS 一千多个 9 秒窗）
+# 一分半到两分半、多音字逐句重判（0n）一分多钟、语气起伏（0c）半分钟。键是这一项读到的声音（采样原样）、逐字时间、句子，加上检查程序
+# （本文件、voice.py、polyphone_guard.py、tone_check.py、dnsmos.py、readings.json、DNSMOS 模型）和用到的音色配置、参考音：任何一样变了就重算，
+# 一样都没变才沿用。源配音没变（只改了画面、同一集出几个画幅）这几项整个沿用；重配了几句时，排在第一句改动之前的句子沿用
+# （后面的句子在整段里的采样位置挪了，切出来的不再一模一样，照旧重算）
+import hashlib
+_HERE = Path(__file__).resolve().parent
+_SC_PATH = root / "build" / "speech_check.cache.json"
+_SC_SIG = hashlib.sha1(b"".join(open(f_, "rb").read() for f_ in [_HERE / n for n in ("speech_check.py", "voice.py", "polyphone_guard.py", "tone_check.py", "dnsmos.py", "readings.json")]
+                                 + [_HERE.parent / "engine/assets.local/dnsmos/sig_bak_ovr.onnx"] if Path(f_).exists())).hexdigest()
+try:
+    SC = json.loads(_SC_PATH.read_text())
+except (OSError, ValueError):
+    SC = {}
+
+
+def _mkey(name, parts):
+    h = hashlib.sha1(_SC_SIG.encode() + name.encode())
+    for q in parts:
+        h.update(b"|" + (q if isinstance(q, bytes) else json.dumps(q, ensure_ascii=False, sort_keys=True, default=str).encode()))
+    return h.hexdigest()
+
+
+def memo(name, parts, fn):
+    """fn() 的结果（要能存成 json）按 name、parts（bytes 或别的，按原样算指纹）和检查程序记下；同样的输入再来就直接给上次的结果"""
+    k = _mkey(name, parts)
+    if k in SC:
+        SC[k] = SC.pop(k)  # 用过的挪到最后，清旧的时留着
+    else:
+        SC[k] = json.loads(json.dumps(fn(), default=float))
+    return SC[k]
+
+
+def save_memo():
+    try:
+        _SC_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _tmp = _SC_PATH.with_suffix(f".{__import__('os').getpid()}.tmp")
+        _tmp.write_text(json.dumps(dict(list(SC.items())[-20000:]), ensure_ascii=False))
+        __import__("os").replace(_tmp, _SC_PATH)
+    except OSError as e:
+        print(f"  [警告] 旁白检查的结论没记成：{e!r}")
+
+
+def exact_span(tm, k, sr):
+    """第 k 句在源配音上的采样号 (i0, i1)：qwen_clone.py 拼整段时记下的（timing.json 的 sr 和 sentences[k] 的 i0、i1，2026-12-14 起），
+    和这一句起止秒数对得上才用；旧的 timing、对话拼起来的（dialogue.py 不记采样号）、采样率不一样的给 None，照原来按秒数切。
+    按采样号切，前面的句子变长变短时，没变的句子切出来一模一样，结论能沿用（按秒数切，起止取到毫秒，挪了位置就差几个采样）"""
+    s = tm["sentences"][k] if k is not None and k < len(tm.get("sentences") or []) else None
+    if not s or tm.get("sr") != sr or not isinstance(s.get("i0"), int) or abs(s["i0"] / sr - s["start"]) > 0.005:
+        return None
+    return s["i0"], s["i1"]
+
+
 # 0. 音色一致性（放在最前：别的检查依赖对齐，换错音频时可能先出错）
 sys.path.insert(0, str(Path(__file__).parent))
 from mlx_audio.tts.utils import load_model
 from voice import load_voice, similarity, pitch_drops
 voice = load_voice()
+# 0d 的背景分（DNSMOS，在 CPU 上量一千多个 9 秒窗，一分半到两分半）先在后台线程里算：后面几项大多在 GPU 上，两边同时跑，到 0d 再取结果
+# （那时还没算完就挪到最后再判，接着往下查）。源配音没变、记下过结论的不起线程（见 memo）
+_src0 = root / "public" / tl.get("source", beats["narration"]["audio"])
+_bak = {"parts": [_src0.read_bytes()]} if voice.get("minBak", 0) else {}
+if _bak and _mkey("0d", _bak["parts"]) not in SC:
+    import threading
+
+    def _bak_run():
+        try:
+            from dnsmos import score as dnsmos_score
+            _bak["bw"] = dnsmos_score(*mono(_src0), jitter=1)[1]
+        except BaseException as e:  # 在主线程取结果时再抛
+            _bak["err"] = e
+    _bak["th"] = threading.Thread(target=_bak_run, daemon=True)
+    _bak["th"].start()
 x0, sr0 = mono(root / "public" / tl["narration"])
 _tts = load_model(str(Path(__file__).parent / "models/Qwen3-TTS-12Hz-1.7B-Base"))  # 只载一次，后面每句音色一致也用它（原来载两遍）
 timing0 = json.loads((root / "data" / beats["narration"]["timing"]).resolve().read_text())
@@ -106,15 +175,19 @@ if voice.get("pitchRangeSt") or voice.get("registerSpreadSt"):
     P = r"[，。；：！？、,.;:!?\"“”'‘’（）()—\s-]"
     ranges, regs, k = [], [], 0
     for si, sent in enumerate([t for t in re.findall(r"[^。？！]+[。？！]?", tm["text"]) if re.sub(P, "", t)]):
-        n, got, a = len(re.sub(P, "", sent)), 0, None
+        n, got, a, j0 = len(re.sub(P, "", sent)), 0, None, k
         while got < n and k < len(tm["words"]):
             w = tm["words"][k]; a = w["start"] if a is None else a; b = w["end"]; got += len(w["text"]); k += 1
         if not mine("", si):
             continue  # 对话：只量主讲（标定的是主讲真人说话的起伏）
-        seg = xs[int(a * xsr):int(b * xsr)]
-        r = pitch_range_st(seg, xsr)
+        # 句子起点按采样号、字按句内时刻（见 exact_span）；这几个字属于 timing 里的哪一句，按第一个字的时刻找
+        k_ = next((q for q, s_ in enumerate(tm.get("sentences") or []) if s_["start"] - 0.02 <= a <= s_["end"] + 0.02), None) if a is not None else None
+        ex = exact_span(tm, k_, xsr)
+        s_ = tm["sentences"][k_] if ex else None
+        seg = xs[ex[0] + round((a - s_["start"]) * xsr):ex[0] + round((b - s_["start"]) * xsr)] if ex else xs[int(a * xsr):int(b * xsr)]
+        r, reg = memo("0c", [seg.tobytes(), xsr], lambda: (lambda r_: [r_, pitch_median_hz(seg, xsr) if r_ is not None else None])(pitch_range_st(seg, xsr)))
         if r is not None:
-            ranges.append((r, sent)); regs.append(pitch_median_hz(seg, xsr))
+            ranges.append((r, sent)); regs.append(reg)
     if ranges:
         med_r = float(np.median([r for r, _ in ranges]))
         spread = float(np.std(12 * np.log2(np.array(regs) / np.median(regs))))
@@ -132,11 +205,20 @@ if min_bak:
     # 在源配音上量（和配音生成时拼好的整段是同一个文件）。DNSMOS 对短片段很敏感：同一句挪 5 个采样 BAK 能差 0.2–0.3，
     # 9 秒窗挪 37 个采样能差 0.8，单句、单窗都当不了关卡；全片 9 秒窗的中位数稳定（挪动只差 ±0.05），
     # 用它拦「整条配音都脏」（比如参考音有底噪）。个别句子偏脏在配音生成时逐句筛（takeMinBak）
-    from dnsmos import score as dnsmos_score
-    xs0, ssr0 = mono(root / "public" / tl.get("source", beats["narration"]["audio"]))
-    _, bw0 = dnsmos_score(xs0, ssr0, jitter=1)
-    med_b = float(np.median(bw0))
-    check("背景干净", med_b >= min_bak, f"整条配音 DNSMOS BAK 9 秒窗中位 {med_b:.2f}（下限 {min_bak}），10% 分位 {np.percentile(bw0, 10):.2f}")
+    def _bak_check():
+        def got():
+            if "th" in _bak:
+                _bak["th"].join()
+            if "err" in _bak:
+                raise _bak["err"]
+            bw0 = _bak["bw"] if "bw" in _bak else __import__("dnsmos").score(*mono(_src0), jitter=1)[1]
+            return [float(np.median(bw0)), float(np.percentile(bw0, 10))]
+        med_b, p10_b = memo("0d", _bak["parts"], got)
+        check("背景干净", med_b >= min_bak, f"整条配音 DNSMOS BAK 9 秒窗中位 {med_b:.2f}（下限 {min_bak}），10% 分位 {p10_b:.2f}")
+    if "th" in _bak and _bak["th"].is_alive():
+        LATER.append(_bak_check)  # 后台还没量完：最后再判，先往下查
+    else:
+        _bak_check()
 
 # 0e. 说话时没有沙沙声：在源配音上逐句量浊音谱平坦度（voice.py 的 voiced_flatness），全片中位数不高于 maxFlatMedian。
 #     用户听 E01 v7–v14「一开口就有背景噪声、说完就没」：那几版中位 0.128，听着干净的 0.083，真人录音 0.03–0.045
@@ -287,22 +369,40 @@ if _rd_path.exists() and timing0.get("sentences"):
         return gen
 
     _refs = {sp: _poly_ref(sp) for sp in speakers}
-    _pbad, _n, _ref_sp = [], 0, None
+    _pbad, _n, _ref_sp = [], 0, [None]
+    # 参照用谁的声音配：参考音的内容和 temperature 进结论的键（换了参考音，参照就不一样）
+    _ref_sig = {sp: [hashlib.sha1(Path(voices[sp]["ref"]).read_bytes()).hexdigest(), voices[sp].get("ref_text"), voices[sp].get("temperature"), voices[sp].get("model")] for sp in speakers}
     for k, s in enumerate(timing0["sentences"]):
         if not PGM.targets(s["text"]):
             continue
         ws = [w_ for w_ in timing0["words"] if w_["start"] >= s["start"] - 0.02 and w_["end"] <= s["end"] + 0.02]
-        # 先不配参照判一遍（快：一集一百来处不到一分钟）；有明显念错嫌疑的读音再带参照判（配参照一处要几秒，全配一集要八分钟）
-        res = [r for r in PGM.check_sentence(_pscorer, xs5, ssr5, s["text"], ws, reviewed=_rev) if not r.get("unaligned") and r["reviewed"] and r.get("how") == "同音"]
-        _n += len(res)
-        sus = {PGM.pair(r["ch"], r["py"]) for r in res if r["margin"] <= -CLEAR_LOW}
-        if not sus:
-            continue
-        if SP[k] != _ref_sp:  # 参照按 (左, 读音, 右) 缓存、不分说话人：换了人就清掉，别拿另一个人的参照比
-            PGM._REF.clear(); PGM._REF_AUDIO.clear(); _ref_sp = SP[k]
-        for r in PGM.check_sentence(_pscorer, xs5, ssr5, s["text"], ws, reviewed=sus, reference=_refs.get(SP[k], _refs[speakers[0]])):
-            if not r.get("unaligned") and clearly_wrong(r):
-                _pbad.append((k, s, r)); revoice_k.add(k)
+        # 只把这一句前后各多 0.2 秒切出来判（offset 是切出来那段的起点）：结论按切出来的声音和相对时间记，句子和前后 0.2 秒没变就沿用。
+        # timing 里有这一句的采样号时按采样号切、字按句内时刻（取到毫秒）重新落到切出来的那段上：前面的句子重配过、这一句挪了位置也一样
+        ex = exact_span(timing0, k, ssr5)
+        if ex:
+            i0, i1 = max(0, ex[0] - int(0.2 * ssr5)), ex[1] + int(0.2 * ssr5)
+            t0_ = ex[0] / ssr5
+            ws = [dict(w_, start=t0_ + round(w_["start"] - s["start"], 3), end=t0_ + round(w_["end"] - s["start"], 3)) for w_ in ws]
+        else:
+            i0, i1 = max(0, int((s["start"] - 0.2) * ssr5)), int((s["end"] + 0.2) * ssr5)
+        seg5, off5 = xs5[i0:i1], i0 / ssr5
+        sp_k = SP[k] if SP[k] in _refs else speakers[0]
+
+        def judge():
+            # 先不配参照判一遍（快：一集一百来处不到一分钟）；有明显念错嫌疑的读音再带参照判（配参照一处要几秒，全配一集要八分钟）
+            res = [r for r in PGM.check_sentence(_pscorer, seg5, ssr5, s["text"], ws, offset=off5, reviewed=_rev) if not r.get("unaligned") and r["reviewed"] and r.get("how") == "同音"]
+            sus = {PGM.pair(r["ch"], r["py"]) for r in res if r["margin"] <= -CLEAR_LOW}
+            if not sus:
+                return [len(res), []]
+            if sp_k != _ref_sp[0]:  # 参照按 (左, 读音, 右) 缓存、不分说话人：换了人就清掉，别拿另一个人的参照比
+                PGM._REF.clear(); PGM._REF_AUDIO.clear(); _ref_sp[0] = sp_k
+            # 记下的结论不带 at（字在整段里的时刻：挪了位置就不对了，下面也不用它）
+            return [len(res), [{q: v_ for q, v_ in r.items() if q != "at"} for r in PGM.check_sentence(_pscorer, seg5, ssr5, s["text"], ws, offset=off5, reviewed=sus, reference=_refs[sp_k])
+                               if not r.get("unaligned") and clearly_wrong(r)]]
+        n_k, bad_k = memo("0n", [seg5.tobytes(), ssr5, [[w_["text"], round(w_["start"] - off5, 4), round(w_["end"] - off5, 4)] for w_ in ws], s["text"], sorted(_rev), _rd, _ref_sig[sp_k]], judge)
+        _n += n_k
+        for r in bad_k:
+            _pbad.append((k, s, r)); revoice_k.add(k)
     check("多音字没有明显念错", not _pbad, f"{len(_pbad)} 处：" + "；".join(f"{s['start']:.1f}s「{s['text'][:12]}」{r['ctx']} 该念 {r['py']}，像 {r['heard']}（实测 {r['margin']:+.1f}，参照 {r['ref']:+.1f}）" for _, s, r in _pbad[:6])
           if _pbad else f"按同音字判得出的核过的多音字 {_n} 处逐句重判，没有明显念错的（该念的比别的读音低 {CLEAR_LOW:g} 以上、参照又比实测高 {CLEAR_GAP:g} 以上才算）")
 
@@ -501,7 +601,7 @@ for b in bad_l:  # 上面一行只列前 8 段，这里每段一行
 
 # 0k. 起音收音不硬切：声音从纯静音 2ms 里就起到 -35dB 以上，或者说着说着一下子断成纯静音（voice.py 的 hard_edges）。
 #     用户听 E02 v5「1:20 有个突兀的声音」：「权重越大」的「权」2ms 里从静音跳到 -20dB，剪开头串进来的字时切在了发声处
-from voice import hard_edges, art_rate
+from voice import hard_edges, art_rate, rate_dev
 he = hard_edges(x0, sr0)
 # 时刻落到具体句子：收音硬切往前看、起音硬切往后看（E05 558 秒「回到那三条规则。」句尾收音硬切，原来按整个片段点名，换种子换成了同一片段里的「第二条说……」）
 EDGE_SIDE = {"收": -0.02, "起": 0.02}
@@ -518,8 +618,11 @@ for spk in speakers:
     for k, sp in enumerate(timing0["sentences"]):
         ws = [w for w in timing0["words"] if sp["start"] - 0.01 <= w["start"] < sp["end"] + 0.01]
         if ws and mine(spk, k) and sum(len(w["text"]) for w in ws) >= RATE.get("minChars", 3):  # 一两个字的句子（「哦。」）量不出语速
-            rates.append((k, art_rate(ws), sp))
-    off = [(k, r, sp) for k, r, sp in rates if abs(r / RATE["target"] - 1) > RATE.get("maxDev", 0.10)]
+            rates.append((k, art_rate(ws), sp, rate_dev(ws, RATE)))
+    # 离目标：不到 rate.shortChars 个字的短句按时长区间量（voice.py 的 rate_dev：对齐器 80ms 一格，几个字的句子量出来跟着格子跳），容差不变；
+    # 相邻两句差多少照原样量（全片语速一致是硬关卡，不放宽）
+    off = [(k, r, sp) for k, r, sp, d in rates if d > RATE.get("maxDev", 0.10)]
+    rates = [(k, r, sp) for k, r, sp, _ in rates]
     for k, r, sp in off:
         revoice_k.add(k)  # 已经知道是哪一句，直接记句号（按时刻反查时，相邻两句范围重叠会落到前一句）
     # 相邻两句忽快忽慢（rate.maxJump，写了才查）：每句都在 maxDev 里，一句 −12%、下一句 +12% 也差了四分之一。
@@ -636,5 +739,8 @@ if rv:
     print(f"要换种子重配的句子：{len(rv)} 句（{rv_path.name}）")
 elif rv_path.exists():
     rv_path.unlink()
+for f_ in LATER:
+    f_()
+save_memo()
 print(f"\n旁白检查失败 {len(fails)} 项")
 sys.exit(1 if fails else 0)

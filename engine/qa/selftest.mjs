@@ -1427,7 +1427,7 @@ expectBeats('写稿自查：只有几个字的问句（配音容易念含糊、�
 }
 // 配音逐句验收（tts/voice.py 的 line_defects，qwen_clone.py 每个候选、退路、缓存复查和整段切出来的句子都用它）：
 // 掉嗓子、破音、硬切、语速离目标超过 maxDev，各造一条合成音，每条都要被点名，干净的那条不能被点名。阈值是 voice.json 的写法，这里给一份固定的
-if (SKIP.has('speech') || !PY_MLX) skip('配音逐句验收：掉嗓子、破音、硬切、语速（单元检查）', SKIP.has('speech') ? '这次没改配音和旁白检查（--skip speech）' : '没有本地配音环境（PY_MLX）');
+if (SKIP.has('speech') || !PY_MLX) skip('配音逐句验收：掉嗓子、破音、硬切、语速（短句按时长区间量）（单元检查）', SKIP.has('speech') ? '这次没改配音和旁白检查（--skip speech）' : '没有本地配音环境（PY_MLX）');
 else {
   const r = spawnSync(PY_MLX, ['-c', `
 import sys, json, numpy as np
@@ -1447,11 +1447,17 @@ cases = {
   "掉嗓子": line_defects(soft(voiced(flat(120, 1))), sr, W(4, 1), V),
   "破音": line_defects(soft(voiced(np.r_[flat(300, 0.5), flat(750, 0.08), flat(300, 0.5)])), sr, W(4, 1.08), V),
   "语速": line_defects(soft(voiced(flat(300, 1))), sr, W(6, 1), V),
+  # 短句（不到 rate.shortChars 个字）的时长按 ±shortSlack 秒的区间量：6 个字 1.35 秒（4.44 字/秒，差 11%）区间里有一头落在 10% 里，算过；
+  # 6 个字 1.2 秒（5 字/秒）放了区间也差 16%，照样报；12 个字 2.7 秒（同样 4.44 字/秒）不是短句，照原样报
+  "短句量不准的一截不算": line_defects(soft(voiced(flat(300, 1.35))), sr, W(6, 1.35), V),
+  "短句太快仍报": line_defects(soft(voiced(flat(300, 1.2))), sr, W(6, 1.2), V),
+  "长句照原样": line_defects(soft(voiced(flat(300, 2.7))), sr, W(12, 2.7), V),
 }
 print(json.dumps(cases, ensure_ascii=False))`], { encoding: 'utf8', cwd: '../tts' });
   let got = {}; try { got = JSON.parse(r.stdout.trim().split('\n').at(-1)); } catch {}
-  const ok = got['干净']?.length === 0 && ['硬切', '掉嗓子', '破音', '语速'].every((k) => got[k]?.some((m) => m.startsWith(k)));
-  record('配音逐句验收：掉嗓子、破音、硬切、语速（单元检查）', ok, (r.stdout || '') + (r.stderr || ''));
+  const ok = got['干净']?.length === 0 && ['硬切', '掉嗓子', '破音', '语速'].every((k) => got[k]?.some((m) => m.startsWith(k)))
+    && got['短句量不准的一截不算']?.length === 0 && ['短句太快仍报', '长句照原样'].every((k) => got[k]?.some((m) => m.startsWith('语速')));
+  record('配音逐句验收：掉嗓子、破音、硬切、语速（短句按时长区间量）（单元检查）', ok, (r.stdout || '') + (r.stderr || ''));
 }
 
 // 回转比对的拼音（tts/voice.py 的 pinyin_syllables 和识别那一边的 heard_syllables，qwen_clone.py 逐句验收、speech_check.py 总混可懂度、line_asr.py 逐句回转都用它）：
@@ -1542,6 +1548,52 @@ print(json.dumps({'ks': [k for k, a, b in sp], 'shou': sentence_at(end1 - 0.05, 
   let o = null;
   try { o = JSON.parse(r.stdout.trim().split('\n').at(-1)); } catch { /* 下面按漏掉记 */ }
   record('旁白检查点名：同一片段里两句，硬切按时刻落到具体句子（单元检查）', !!o && o.ks.join() === '0,1,2' && o.shou === 1 && o.qi === 2 && o.edge === 1 && o.mid === 0 && o.far === null, (r.stdout || '') + (r.stderr || ''));
+}
+// ---------- 说话时书写声让一让（engine/audio/ducking.py，mix.py 用它；单元检查）：开口那一刻书写声已经压满（foleyLead）、
+// 开口后一小段再多压一点（foleyOnset），说话中间压的和原来一样，停顿里不压（笔声还在）；两项都不写时和原来逐采样相同。
+// 原来平滑窗以开口为中心，开口那一刻只压了一半（-4.5dB），句首辅音被写字声盖住，总混回转一轮轮点名 ----------
+{
+  const r = spawnSync(PY_QA, ['-c', `
+import sys, json
+sys.path.insert(0, 'audio')
+import numpy as np
+from scipy.ndimage import uniform_filter1d
+from ducking import foley_db
+sr = 8000
+seg = lambda a, b: slice(int(a * sr), int(b * sr))
+voice = np.zeros(4 * sr); raw = np.zeros(4 * sr)
+for a, b in ((1.0, 2.0), (2.5, 3.5)):  # 两段话，中间停 0.5 秒
+    voice[seg(a, b)] = 0.3 * np.sin(2 * np.pi * 300 * np.arange(int((b - a) * sr)) / sr); raw[seg(a, b)] = -12.0
+old = uniform_filter1d(raw, int(0.25 * sr), mode='constant') * 0.75
+plain, n0 = foley_db(voice, raw, {'foleyDuck': 0.75}, sr)
+new, n = foley_db(voice, raw, {'foleyDuck': 0.75, 'foleyLead': 0.125, 'foleyOnset': {'db': -6, 'sec': 0.3, 'quietSec': 0.15}}, sr)
+at = lambda x, t: round(float(x[int(t * sr)]), 2)
+print(json.dumps({'same': bool(np.allclose(plain, old)) and n0 == 0, 'n': n, 'oldOn': at(old, 1.0), 'newOn': at(new, 1.0), 'newOn2': at(new, 2.5),
+                  'mid': [at(old, 1.6), at(new, 1.6)], 'gap': at(new, 2.25), 'before': at(new, 0.5)}))`], { encoding: 'utf8', cwd: '.' });
+  let o = null;
+  try { o = JSON.parse(r.stdout.trim().split('\n').at(-1)); } catch { /* 下面按漏掉记 */ }
+  record('说话时书写声：开口前压满、开口后多压一点、停顿里不压，不配置时和原来相同（单元检查）',
+    !!o && o.same && o.n === 2 && o.oldOn > -5 && o.newOn <= -14 && o.newOn2 <= -14 && Math.abs(o.mid[0] + 9) < 0.1 && Math.abs(o.mid[1] + 9) < 0.1 && o.gap > -1 && o.before === 0,
+    (r.stdout || '') + (r.stderr || ''));
+}
+// ---------- 短句的语速按时长区间量（tts/voice.py 的 rate_dev，配音逐句验收、换种子和旁白检查都用它；单元检查）：
+// 对齐器的时间戳 80ms 一格，字少的句子量出来的语速跟着格子跳；不到 shortChars 个字的句子时长按 ±shortSlack 秒的区间算，
+// 区间里有一个语速落在容差里就算过。容差不变：放了区间还差得多的照样报，字够多的句子照原样量。voice.py 顶上要 mlx，这里换成空模块 ----------
+{
+  const r = spawnSync(PY_QA, ['-c', `
+import sys, types, json
+sys.modules['mlx'] = types.ModuleType('mlx'); sys.modules['mlx.core'] = types.ModuleType('mlx.core'); sys.modules['mlx'].core = sys.modules['mlx.core']
+sys.path.insert(0, '../tts')
+from voice import rate_dev, art_rate
+W = lambda n, d: [{"text": "字", "start": i * d / n, "end": (i + 1) * d / n} for i in range(n)]
+R = {"target": 4.0}
+print(json.dumps({"short_in": rate_dev(W(6, 1.5), R), "short_edge": round(rate_dev(W(6, 1.35), R), 3), "short_fast": round(rate_dev(W(6, 1.2), R), 3),
+  "long": round(rate_dev(W(12, 2.7), R), 3), "long_raw": round(abs(art_rate(W(12, 2.7)) / 4 - 1), 3),
+  "off": round(rate_dev(W(6, 1.35), {**R, "shortChars": 0}), 3)}))`], { encoding: 'utf8' });
+  let o = null;
+  try { o = JSON.parse(r.stdout.trim().split('\n').at(-1)); } catch { /* 下面按漏掉记 */ }
+  record('短句语速按时长区间量：量不准的一截不算，差得多的照样报，长句照原样（单元检查）',
+    !!o && o.short_in === 0 && o.short_edge < 0.1 && o.short_fast > 0.15 && o.long === o.long_raw && o.long > 0.1 && o.off > 0.1, (r.stdout || '') + (r.stderr || ''));
 }
 // ---------- 配音断句（tts/voice.py 的 phrasing，单元检查）：没标点却停、字拖长（E04「天黑不天黑」：没有静音，「黑」拖了 0.56 秒）都要报；
 // 逗号前、句末的字拖长是正常停顿和收尾，不报。合成的音频：每个字一段连续的浊音，标点处留静音。voice.py 顶上要 mlx，这里换成空模块 ----------

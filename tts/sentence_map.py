@@ -40,3 +40,16 @@ def sentence_at(t, spans, side=0.0, tol=0.3):
         return inside[-1] if side > 0 else inside[0]
     near = min(((min(abs(p - a), abs(p - b)), k) for k, a, b in spans), default=None)
     return near[1] if near and near[0] <= tol else None
+
+
+def exact_span(tm, k, sr):
+    """第 k 句在源配音上的采样号 (i0, i1)：qwen_clone.py 拼整段时记下的（timing.json 的 sr 和 sentences[k] 的 i0、i1，2026-12-14 起），
+    起止都和这一句的秒数对得上（差不到 5 毫秒）才用；旧的 timing、对话拼起来的（dialogue.py 不记采样号）、采样率不一样的给 None，
+    调用方照原来按秒数切。按采样号切，前面的句子变长变短时，没变的句子切出来一模一样，旁白检查的结论能沿用（按秒数切，起止取到毫秒，挪了位置就差几个采样）"""
+    ss = tm.get("sentences") or []
+    s = ss[k] if k is not None and 0 <= k < len(ss) else None
+    if not s or tm.get("sr") != sr or not isinstance(s.get("i0"), int) or not isinstance(s.get("i1"), int):
+        return None
+    if abs(s["i0"] / sr - s["start"]) > 0.005 or abs(s["i1"] / sr - s["end"]) > 0.005:
+        return None
+    return s["i0"], s["i1"]

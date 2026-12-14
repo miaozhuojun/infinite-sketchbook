@@ -665,8 +665,13 @@ def synth_sentence(text, seed0, R, strict=False, tone=None, again=False, last=Tr
             continue
         # 打分：离语气目标多远 + 和声音包音色差多少（同一段参考音挑出来的，语气有变化、音色不变）
         pr = prosody(audio, sr, rel)
-        # 短句按时长区间量（voice.py 的 rate_dev：对齐器 80ms 一格，几个字的句子量出来的语速跟着格子跳）
-        if RATE.get("target") and len(re.sub(PUNCT, "", text)) >= RATE_MIN and (rd := rate_dev(rel, RATE)) > RATE.get("takeTol", 0.08):
+        # 短句按时长区间量（voice.py 的 rate_dev：对齐器 80ms 一格，几个字的句子量出来的语速跟着格子跳）。
+        # 放宽只在不和上一句差出 maxJump 时用：相邻两句差多少照原样量，放宽出来的那一点不能变成成片检查的「忽快忽慢」、来回重配（PR #112 审查）；
+        # 上一句不知道（第一句、对话换了人、FLOW 没开）或差出去了，就按原来的量法
+        rd = rate_dev(rel, RATE) if RATE.get("target") else 0.0
+        if RATE.get("maxJump") and PREV.get("artRate") and abs(pr["artRate"] / PREV["artRate"] - 1) > RATE["maxJump"]:
+            rd = max(rd, abs(pr["artRate"] / RATE["target"] - 1))
+        if RATE.get("target") and len(re.sub(PUNCT, "", text)) >= RATE_MIN and rd > RATE.get("takeTol", 0.08):
             reject(text, seed, "语速不对", f"：语速 {pr['artRate']:.2f} 字/秒，离这个声音的 {RATE['target']} 超过 {RATE.get('takeTol', 0.08):.0%}，换种子重来")
             pool_rate.append((rd, (audio, sr, seed, note, rel, bk)))
             continue
@@ -1037,6 +1042,7 @@ for i, sent in enumerate(sents):
         key = full_key  # 样片：这句精配过，直接用精配的那条
     cached = not args.no_cache and os.path.exists(key + ".wav") and os.path.exists(key + ".json")
     seen_ok = cached and checked_ok(key, sent)  # 上次复查过、声音 json 检查程序都没变：沿用结论，下面这几项不再重查（见 CHECK_SIG）
+    full_checked = cached and not seen_ok  # 这一遍对 key 走了整套复查（中途判不过就不用它）；只有走完整套的才记 .checked
     if cached and not seen_ok and FLOOR and pitch_drops(*sf.read(key + ".wav", dtype="float32"), GEN_FLOOR):
         print(f"  缓存里的「{sent}」掉嗓子，重新生成")  # 缓存是在加这项检查之前生成的，不能直接信
         cached = False
@@ -1079,6 +1085,7 @@ for i, sent in enumerate(sents):
     if FAST and not cached:
         key = os.path.join(CACHE, cache_key(sent))  # 精配那条没过复查：快配写进快配的缓存，绝不覆盖精配的
         cached = not args.no_cache and os.path.exists(key + ".wav") and os.path.exists(key + ".json")
+        full_checked = False  # 退回来的这一条这一遍只查了断句，不记「查过」（以后精配那条不在了，它要从头查）
         if cached and stray_cached(key, sent):
             cached = False
     if cached:
@@ -1088,8 +1095,10 @@ for i, sent in enumerate(sents):
         n_cached += 1
         if sent not in POLY_SKIP:
             poly_mark(key + ".json")  # 走到这里，多音字这一关判过了（或以前判过）：记下，读法不变就不再打分
-        if not seen_ok:
-            mark_checked(key, sent)  # 多音字记号写进 json 以后再记指纹
+        # 多音字记号写进 json 以后再记指纹。多音字这一遍没判成的（POLY_SKIP：对不上逐字时间、参照分不开）不记：
+        # 记了下一遍就跳过多音字、给它补上「判过」的记号，「单听确认」从报告里消失（PR #112 审查）；不记就每遍照旧重判、照旧列出
+        if full_checked and sent not in POLY_SKIP:
+            mark_checked(key, sent)
         if not FAST and POLY_FALLBACK in (meta.get("note") or ""):  # 上次没判过、用了最像的一条：每次都列出来，等人单听
             POLY_LOG.append({"kind": "没判过、用最像的一条（单听确认）", "text": sent, "cached": True, **({"ctx": meta["polyCtx"]} if meta.get("polyCtx") else {})})
     else:
@@ -1321,8 +1330,7 @@ def assembled_defects(full, spans, words):
     bad = {}
     if NO_BREAKS:
         kb = asm_key("breaks", sr, full.tobytes())
-        if kb not in ASM_MEMO:
-            ASM_MEMO[kb] = [[float(t_), float(j)] for t_, j in pitch_breaks(full, sr)]
+        ASM_MEMO[kb] = ASM_MEMO.pop(kb) if kb in ASM_MEMO else [[float(t_), float(j)] for t_, j in pitch_breaks(full, sr)]  # 用过的挪到最后，清旧的时留着
         for t_, j in ASM_MEMO[kb]:
             for k, sp in enumerate(spans):
                 if sp["start"] - 0.05 <= t_ <= sp["end"] + 0.05:
@@ -1330,7 +1338,9 @@ def assembled_defects(full, spans, words):
     for k, sp in enumerate(spans):
         seg, rel = full[sp["i0"]:sp["i1"]], sp["rel"]
         ks = asm_key("sent", sr, seg.tobytes(), json.dumps(rel, ensure_ascii=False))
-        if ks not in ASM_MEMO:
+        if ks in ASM_MEMO:
+            ASM_MEMO[ks] = ASM_MEMO.pop(ks)
+        else:
             d = []
             if FLOOR and pitch_drops(seg, sr, FLOOR):
                 d.append("掉嗓子")

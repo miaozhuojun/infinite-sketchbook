@@ -1549,8 +1549,26 @@ print(json.dumps({'ks': [k for k, a, b in sp], 'shou': sentence_at(end1 - 0.05, 
   try { o = JSON.parse(r.stdout.trim().split('\n').at(-1)); } catch { /* 下面按漏掉记 */ }
   record('旁白检查点名：同一片段里两句，硬切按时刻落到具体句子（单元检查）', !!o && o.ks.join() === '0,1,2' && o.shou === 1 && o.qi === 2 && o.edge === 1 && o.mid === 0 && o.far === null, (r.stdout || '') + (r.stderr || ''));
 }
+// ---------- 旁白检查按采样号切句（tts/sentence_map.py 的 exact_span，单元检查）：timing 记了采样率和这一句的 i0、i1，起止都和秒数对得上才用；
+// 旧的 timing（没有 sr）、对话拼的（dialogue.py 不记 i0）、采样率不一样、起止对不上的都给 None，旁白检查照原来按秒数切，不拿错位的切法沿用结论 ----------
+{
+  const r = spawnSync(PY_QA, ['-c', `
+import sys, json
+sys.path.insert(0, '../tts')
+from sentence_map import exact_span
+S = [{'text': 'a', 'start': 0.5, 'end': 1.5, 'i0': 12000, 'i1': 36000}, {'text': 'b', 'start': 1.9, 'end': 2.5, 'i0': 45600, 'i1': 60000}]
+tm = {'sr': 24000, 'sentences': S}
+print(json.dumps({'ok': exact_span(tm, 1, 24000) == (45600, 60000), 'sr': exact_span(tm, 0, 48000), 'old': exact_span({'sentences': S}, 0, 24000),
+  'dialogue': exact_span({'sr': 24000, 'sentences': [{'text': 'a', 'start': 0.5, 'end': 1.5}]}, 0, 24000),
+  'start': exact_span({'sr': 24000, 'sentences': [dict(S[0], start=0.6)]}, 0, 24000), 'end': exact_span({'sr': 24000, 'sentences': [dict(S[0], end=1.6)]}, 0, 24000),
+  'none': exact_span(tm, None, 24000), 'out': exact_span(tm, 5, 24000)}))`], { encoding: 'utf8' });
+  let o = null;
+  try { o = JSON.parse(r.stdout.trim().split('\n').at(-1)); } catch { /* 下面按漏掉记 */ }
+  record('旁白检查按采样号切句：只在 timing 记了采样号、起止对得上时用，旧 timing 和对话照原来切（单元检查）',
+    !!o && o.ok && ['sr', 'old', 'dialogue', 'start', 'end', 'none', 'out'].every((k) => o[k] === null), (r.stdout || '') + (r.stderr || ''));
+}
 // ---------- 说话时书写声让一让（engine/audio/ducking.py，mix.py 用它；单元检查）：开口那一刻书写声已经压满（foleyLead）、
-// 开口后一小段再多压一点（foleyOnset），说话中间压的和原来一样，停顿里不压（笔声还在）；两项都不写时和原来逐采样相同。
+// 开口后一小段再多压一点（foleyOnset），说话中间压的和原来一样，半秒以上的停顿里不压（笔声还在）；两项都不写时和原来逐采样相同。
 // 原来平滑窗以开口为中心，开口那一刻只压了一半（-4.5dB），句首辅音被写字声盖住，总混回转一轮轮点名 ----------
 {
   const r = spawnSync(PY_QA, ['-c', `

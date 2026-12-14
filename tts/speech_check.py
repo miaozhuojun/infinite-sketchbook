@@ -66,14 +66,17 @@ def _mkey(name, parts):
     return h.hexdigest()
 
 
-def memo(name, parts, fn):
-    """fn() 的结果（要能存成 json）按 name、parts（bytes 或别的，按原样算指纹）和检查程序记下；同样的输入再来就直接给上次的结果"""
+def memo(name, parts, fn, keep=None):
+    """fn() 的结果（要能存成 json）按 name、parts（bytes 或别的，按原样算指纹）和检查程序记下；同样的输入再来就直接给上次的结果。
+    keep(结果) 为假时这次不记（没判完整的，比如配参照出了错：下次照旧重判）"""
     k = _mkey(name, parts)
     if k in SC:
         SC[k] = SC.pop(k)  # 用过的挪到最后，清旧的时留着
-    else:
-        SC[k] = json.loads(json.dumps(fn(), default=float))
-    return SC[k]
+        return SC[k]
+    r = json.loads(json.dumps(fn(), default=float))
+    if keep is None or keep(r):
+        SC[k] = r
+    return r
 
 
 def save_memo():
@@ -84,16 +87,6 @@ def save_memo():
         __import__("os").replace(_tmp, _SC_PATH)
     except OSError as e:
         print(f"  [警告] 旁白检查的结论没记成：{e!r}")
-
-
-def exact_span(tm, k, sr):
-    """第 k 句在源配音上的采样号 (i0, i1)：qwen_clone.py 拼整段时记下的（timing.json 的 sr 和 sentences[k] 的 i0、i1，2026-12-14 起），
-    和这一句起止秒数对得上才用；旧的 timing、对话拼起来的（dialogue.py 不记采样号）、采样率不一样的给 None，照原来按秒数切。
-    按采样号切，前面的句子变长变短时，没变的句子切出来一模一样，结论能沿用（按秒数切，起止取到毫秒，挪了位置就差几个采样）"""
-    s = tm["sentences"][k] if k is not None and k < len(tm.get("sentences") or []) else None
-    if not s or tm.get("sr") != sr or not isinstance(s.get("i0"), int) or abs(s["i0"] / sr - s["start"]) > 0.005:
-        return None
-    return s["i0"], s["i1"]
 
 
 # 0. 音色一致性（放在最前：别的检查依赖对齐，换错音频时可能先出错）
@@ -121,7 +114,7 @@ _tts = load_model(str(Path(__file__).parent / "models/Qwen3-TTS-12Hz-1.7B-Base")
 timing0 = json.loads((root / "data" / beats["narration"]["timing"]).resolve().read_text())
 # 每句在成片旁白上的范围：这句配音（timing 的 sentences）在源配音上的起止，经过每个片段映射到成片上（sentence_map.py）。
 # 原来按「片段归句」，一个片段含两句时短的那句没有范围（E05 132 句里 18 句），按句的检查查不到它，点名也落到同一片段的另一句上
-from sentence_map import sentence_spans, sentence_at
+from sentence_map import sentence_spans, sentence_at, exact_span
 _spans = sentence_spans(tl["audioClips"], timing0.get("sentences", []))
 def sentence_ranges():
     yield from _spans
@@ -393,13 +386,16 @@ if _rd_path.exists() and timing0.get("sentences"):
             res = [r for r in PGM.check_sentence(_pscorer, seg5, ssr5, s["text"], ws, offset=off5, reviewed=_rev) if not r.get("unaligned") and r["reviewed"] and r.get("how") == "同音"]
             sus = {PGM.pair(r["ch"], r["py"]) for r in res if r["margin"] <= -CLEAR_LOW}
             if not sus:
-                return [len(res), []]
+                return [len(res), [], True]
             if sp_k != _ref_sp[0]:  # 参照按 (左, 读音, 右) 缓存、不分说话人：换了人就清掉，别拿另一个人的参照比
                 PGM._REF.clear(); PGM._REF_AUDIO.clear(); _ref_sp[0] = sp_k
+            rr = PGM.check_sentence(_pscorer, seg5, ssr5, s["text"], ws, offset=off5, reviewed=sus, reference=_refs[sp_k])
+            # 可疑的读音带参照判时参照没配出来（ref 是 None，比如显存紧张时合成出错），这一句算没判完整：结论不记，下次照旧重判（PR #112 审查）
+            done = all(r.get("ref") is not None for r in rr if not r.get("unaligned") and r.get("how") == "同音" and r.get("reviewed")
+                       and r.get("margin") is not None and r["margin"] <= -CLEAR_LOW)
             # 记下的结论不带 at（字在整段里的时刻：挪了位置就不对了，下面也不用它）
-            return [len(res), [{q: v_ for q, v_ in r.items() if q != "at"} for r in PGM.check_sentence(_pscorer, seg5, ssr5, s["text"], ws, offset=off5, reviewed=sus, reference=_refs[sp_k])
-                               if not r.get("unaligned") and clearly_wrong(r)]]
-        n_k, bad_k = memo("0n", [seg5.tobytes(), ssr5, [[w_["text"], round(w_["start"] - off5, 4), round(w_["end"] - off5, 4)] for w_ in ws], s["text"], sorted(_rev), _rd, _ref_sig[sp_k]], judge)
+            return [len(res), [{q: v_ for q, v_ in r.items() if q != "at"} for r in rr if not r.get("unaligned") and clearly_wrong(r)], done]
+        n_k, bad_k, _ = memo("0n", [seg5.tobytes(), ssr5, [[w_["text"], round(w_["start"] - off5, 4), round(w_["end"] - off5, 4)] for w_ in ws], s["text"], sorted(_rev), _rd, _ref_sig[sp_k]], judge, keep=lambda r: r[2])
         _n += n_k
         for r in bad_k:
             _pbad.append((k, s, r)); revoice_k.add(k)

@@ -1378,6 +1378,13 @@ expectBeats('旁白说东西变了，这一句一笔没画', (b) => {
   b.style = { narrative: { [b.kind]: { changeWords: reEsc(strip(p.text).slice(0, 2)), changeNames: noNames } } };
   p.actions = []; delete p.focus; delete p.frame; delete p.revisit; delete p.camera;
 }, compileNoFix(TGT), /说.{1,4}，这一句一笔没画/, { any: true });
+// 字多画少（narrative.drawShare）、照念旁白的字（narrative.echo）：e08-reviewer 样片 v2 笔下 94% 的墨是字、26 段字照抄旁白。
+// 默认只是建议，私有配置设成 hard，所以报成建议或问题都算（any）。演示分镜不是 episode：上限写在它自己的 kind 下面
+const inkCfg = (b, o) => { b.style = { ...b.style, narrative: { [b.kind]: o } }; };
+expectBeats('字多画少：上限 0 就报', (b) => inkCfg(b, { maxTextInk: 0 }), compileNoFix(TGT), /全片笔下 \d+% 的墨是字/, { any: true });
+expectBeats('照念旁白：上限 0 就报', (b) => inkCfg(b, { maxEcho: 0, echoMin: 1 }), compileNoFix(TGT), /段字照念旁白/, { any: true });
+expectBeats('字多画少、照念上限放到最宽：都不报', (b) => inkCfg(b, { maxTextInk: 1, maxSectionTextInk: 1, maxEcho: 99 }), compileNoFix(TGT),
+  /^(?![\s\S]*(墨是字|照念旁白))[\s\S]*时长 [\d.]+s/, { any: true });  // 要看到编译跑完（时长那行），不让编译崩了也算过
 // 画太满（layout.crowded）：e06-damp 样片 v1、e07-fur 静帧 s1–s3 三轮审稿点名。默认只是建议，私有配置设成 hard，所以报成建议或问题都算（any）。
 // 上限按基线时间线里最满的那一句（M 块）定：上限 M − 1 要报；在 M 块的那一句里加一段接写（after）、两格同一张表（grid），上限 M + 1 不报（接写和那段字是一块、
 // 两格是一块，只多了一块）；同样两段字不写 grid 就是两块，要报（对照：证明加的字真在取景里）

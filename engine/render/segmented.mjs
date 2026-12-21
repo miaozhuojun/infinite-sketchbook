@@ -146,18 +146,29 @@ export async function renderSegmented(tlPath, outFile, { audio = null, scale = 1
       }
     }
     const todo = segs.filter((s) => !s.reused);
-    // 各段共用一个浏览器：不传时 renderMedia 每段自己开一个、渲完关掉，每段多一秒多（E08 22 段整片 264s → 231s）
-    const browser = todo.length ? await openBrowser('chrome', { chromiumOptions }) : null;
+    // 各段共用一个浏览器：不传时 renderMedia 每段自己开一个、渲完关掉，每段多一秒多（E08 22 段整片 264s → 231s）。
+    // 浏览器中途崩了，Remotion 会把它关掉换自己的，共用的那个就废了：这一段换个新浏览器重渲一次，再不行才报错
+    const launch = () => openBrowser('chrome', { chromiumOptions, forceDeviceScaleFactor: scale });
+    const shut = (b) => b?.close({ silent: true }).catch(() => {});
+    let browser = todo.length ? await launch() : null;
     try {
       for (const [i, s] of todo.entries()) {
         const tmp = file(s) + '.part.mp4', ts = Date.now();
-        await renderMedia({ serveUrl, composition, codec: 'h264', muted: true, frameRange: [s.f0, s.f1 - 1], outputLocation: tmp, scale,
-          ...(preset ? { x264Preset: preset } : {}), ...(concurrency ? { concurrency } : {}), chromiumOptions, logLevel: 'error', ...(browser ? { puppeteerInstance: browser } : {}) });
+        const once = () => renderMedia({ serveUrl, composition, codec: 'h264', muted: true, frameRange: [s.f0, s.f1 - 1], outputLocation: tmp, scale,
+          ...(preset ? { x264Preset: preset } : {}), ...(concurrency ? { concurrency } : {}), chromiumOptions, logLevel: 'error', puppeteerInstance: browser });
+        try {
+          await once();
+        } catch (e) {
+          log(`  段 ${i + 1}/${todo.length} 渲染失败（${String(e?.message ?? e).split('\n')[0].slice(0, 120)}），换个浏览器重渲一次`);
+          await shut(browser);
+          browser = await launch();
+          await once();
+        }
         fs.renameSync(tmp, file(s));
         log(`  段 ${i + 1}/${todo.length}：${s.t0.toFixed(1)}–${s.t1.toFixed(1)}s（${((Date.now() - ts) / 1000).toFixed(1)}s）`);
       }
     } finally {
-      await browser?.close({ silent: true });
+      await shut(browser);
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

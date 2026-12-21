@@ -155,7 +155,7 @@ const InkStroke: React.FC<{ s: Stroke; i: number; t: number; mode: InkMode; st: 
   }
   return <path d={inkPath(s, p, st.ink.freehand)} fill={s.color} />;
 };
-// 写完的笔画每帧轮廓都一样：算一次记下来（同一页按帧号顺着渲，后面的帧直接用），没写完的照旧每帧现算。
+// 写完的笔画每帧轮廓都一样：在这一页里算一次记下来，之后的帧直接用，没写完的照旧每帧现算。
 // 输出的路径字符串和现算的逐字相同，画面不变。一集写到后面一帧有几千笔，原来每帧把写完的笔全部重算一遍：
 // 单页每帧 70ms → 48ms，整片渲染快约四分之一（2026-12 实测，60 秒画面 10 页并发 21.7s → 16s）
 const doneInk = new WeakMap<Stroke, { fh: Style['ink']['freehand']; d: string }>();

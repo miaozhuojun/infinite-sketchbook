@@ -26,6 +26,7 @@ const ENGINE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const sha = (x) => createHash('sha256').update(typeof x === 'string' ? x : JSON.stringify(x)).digest('hex');
 
 // 渲染并发：Remotion 默认取一半核、最多 8。M3 Max（14 核）上 10 比默认 7 快约 8%，12、14 不再快（E03 600 帧实测 7.6s → 7.0s）。
+// Remotion 换成共享内存截帧以后（4.0.53x 起），7、10、14 页在同样 60 秒画面上差不到 1 秒（2026-12 实测），沿用 10。
 // 核多的机器留 4 个核给系统和编码，核少的（CI）用默认
 export const defaultConcurrency = () => (os.cpus().length >= 12 ? os.cpus().length - 4 : null);
 
@@ -145,20 +146,26 @@ export async function renderSegmented(tlPath, outFile, { audio = null, scale = 1
       }
     }
     const todo = segs.filter((s) => !s.reused);
-    for (const [i, s] of todo.entries()) {
-      const tmp = file(s) + '.part.mp4', ts = Date.now();
-      await renderMedia({ serveUrl, composition, codec: 'h264', muted: true, frameRange: [s.f0, s.f1 - 1], outputLocation: tmp, scale,
-        ...(preset ? { x264Preset: preset } : {}), ...(concurrency ? { concurrency } : {}), chromiumOptions, logLevel: 'error' });
-      fs.renameSync(tmp, file(s));
-      log(`  段 ${i + 1}/${todo.length}：${s.t0.toFixed(1)}–${s.t1.toFixed(1)}s（${((Date.now() - ts) / 1000).toFixed(1)}s）`);
+    // 各段共用一个浏览器：不传时 renderMedia 每段自己开一个、渲完关掉，每段多一秒多（E08 22 段整片 264s → 231s）
+    const browser = todo.length ? await openBrowser('chrome', { chromiumOptions }) : null;
+    try {
+      for (const [i, s] of todo.entries()) {
+        const tmp = file(s) + '.part.mp4', ts = Date.now();
+        await renderMedia({ serveUrl, composition, codec: 'h264', muted: true, frameRange: [s.f0, s.f1 - 1], outputLocation: tmp, scale,
+          ...(preset ? { x264Preset: preset } : {}), ...(concurrency ? { concurrency } : {}), chromiumOptions, logLevel: 'error', ...(browser ? { puppeteerInstance: browser } : {}) });
+        fs.renameSync(tmp, file(s));
+        log(`  段 ${i + 1}/${todo.length}：${s.t0.toFixed(1)}–${s.t1.toFixed(1)}s（${((Date.now() - ts) / 1000).toFixed(1)}s）`);
+      }
+    } finally {
+      await browser?.close({ silent: true });
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
   // 无损拼接（每段都从关键帧开始、编码参数一样），再配混音：Remotion 整条渲时是 48kHz 立体声 AAC 320k，这里一样；配音比画面短就补静音，长就截到画面长
   const list = path.join(path.dirname(path.resolve(outFile)), `.${path.basename(outFile)}.concat-${process.pid}.txt`); // 每次运行自己的清单，同一集同时跑两次也不互相覆盖
+  fs.mkdirSync(path.dirname(path.resolve(outFile)), { recursive: true }); // 先建输出目录再写清单（新的 out/ 目录原来在这里报 ENOENT）
   fs.writeFileSync(list, segs.map((s) => `file '${file(s)}'`).join('\n'));
-  fs.mkdirSync(path.dirname(path.resolve(outFile)), { recursive: true });
   const dur = (tl.durationInFrames / tl.fps).toFixed(6);
   if (audio) ff(['-f', 'concat', '-safe', '0', '-i', list, '-i', audio, '-map', '0:v', '-map', '1:a', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '320k', '-ar', '48000', '-ac', '2', '-af', 'apad', '-t', dur, outFile]);
   else ff(['-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', '-t', dur, outFile]);

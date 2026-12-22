@@ -15,8 +15,9 @@
      念错 −22），两条参照一起把这类偏差扣掉。
      原来只配该念的那一条、比它低 REF_SLACK 以内才算对：参照只念五个字，念得比整句里清楚，配出来又忽高忽低（同一处「调查」1.6 和 6.2），
      碰上高的那次，整句念对的候选全被拦。2026-12-22 e08-reviewer：精配一轮拦 54–67 次，是退稿最多的一项，三分之一以上听出来的就是该念的音。
-     校准（25 种读音各放进原来的分句，换成该念的 / 别的读音的同音字各配 2 条）：念对的 margin 中位 +3.4，念错的 −7.3；
-     按两条正中判，念对的误拦 6%（原来 8%，参照碰上高的那次远不止），念错的漏过 2%（原来 2%，同一处）。
+     校准（25 种读音各放进原来的分句，换成该念的 / 别的读音的同音字各配 2 条，念对、念错各 50 条）：念对的 margin 中位 +3.4，念错的 −7.3；
+     按两条正中判，念对的误拦 3 条（原来 4 条，参照碰上高的那次远不止），念错的漏过 1 条（原来也是 1 条，同一处）。
+     正中再低也不低过「该念的参照 − REF_FAR」：两条参照差得很远时正中会落到明显念错的地方（参照 −2.7 / −21.2，正中 −12，−11.5 就放过去了，PR #117 审查）。
 
 没有同音字的读音（散 sàn 只有「散」自己念，更 gèng、少 shǎo、难 nàn、空 kōng 也是；E06 2026-11-25 发现「身上散的热」念成 sǎn 没拦住）：
   - 先放宽「只有一个读音」：拼音库标了几个读音、但词表里 97% 以上的词都念同一个的字也算（插 chā、拆 chāi、神 shén、控 kòng），
@@ -57,6 +58,7 @@ WINDOW = 2          # 左右各取几个字的声音和原文
 PER_READING = 3     # 每个读音最多几个同音写法
 MARGIN = 2.0        # 该念的读音至少要比别的读音高这么多（对数概率）才算念清楚了（不带参照时）
 OK_MARGIN = 3.0     # 高过这么多就不用配参照
+REF_FAR = 6.0       # 比该念的参照低这么多以上的，两条参照正中再低也算念错（E08 校准念错的差 6 以上；比 voice.clearly_wrong 的 CLEAR_GAP 8 严，过了这一关的旁白检查不会再点名）
 REF_SLACK = 2.5     # 只有该念读音那一条参照可用时（另一条没配出来，或两条分不开），比它低不过这么多算念对（E08 校准：念对的和参照差 0–1，念错的差 6 以上）
 
 
@@ -366,16 +368,17 @@ def check_sentence(scorer, x, sr, text, words, offset=0.0, reviewed=None, refere
         others = [r for r in cands if r != py]
         margin, best = _margin(scorer, seg, left, right, py, others, cands)
         alt = max(others, key=lambda r: best[r])
-        line, ref = OK_MARGIN if reference else MARGIN, None
+        line, ref, bad_ref = OK_MARGIN if reference else MARGIN, None, None
         ok = margin >= line
         if not ok and reference and rv:
             ref = _ref_margin(scorer, reference, left, right, py, others, cands, py)
             if ref is not None and margin < ref - REF_SLACK:  # 离该念的参照够近就不用配第二条
-                line = pass_line(ref, _ref_margin(scorer, reference, left, right, py, others, cands, alt))
+                bad_ref = _ref_margin(scorer, reference, left, right, py, others, cands, alt)
+                line = pass_line(ref, bad_ref)
             elif ref is not None:
                 line = ref - REF_SLACK
             ok = ref is not None and margin >= line
-        res.append({**base, "heard": py if margin > 0 else alt, "margin": round(margin, 2), "ok": ok, "ref": ref, "z": None, "gap": round(margin - line, 2),
+        res.append({**base, "heard": py if margin > 0 else alt, "margin": round(margin, 2), "ok": ok, "ref": ref, "refWrong": bad_ref, "line": round(line, 2), "z": None, "gap": round(margin - line, 2),
                     "say": cands[py][0], "scores": {r: round(v, 2) for r, v in best.items()}})
     return res
 
@@ -441,13 +444,13 @@ _REF = {}
 
 
 def pass_line(right, wrong):
-    """过线：该念读音的参照和别的读音的参照正中。那一条没配出来（None）、或两条差不到 MIN_SPREAD（这一处分不开），退回「比该念的低不过 REF_SLACK」"""
-    return right - REF_SLACK if wrong is None or right - wrong < MIN_SPREAD else min(right - REF_SLACK, (right + wrong) / 2)
+    """过线：该念读音的参照和别的读音的参照正中，但不低过「该念的 − REF_FAR」。那一条没配出来（None）、或两条差不到 MIN_SPREAD（这一处分不开），退回「比该念的低不过 REF_SLACK」"""
+    return right - REF_SLACK if wrong is None or right - wrong < MIN_SPREAD else min(right - REF_SLACK, max(right - REF_FAR, (right + wrong) / 2))
 
 
 def _ref_margin(scorer, reference, left, right, py, others, cands, read):
     """参照：这一小段把多音字换成读音 read 的同音字，用同一个音色配一遍，算 py 对别的读音的 margin（按窗口文字缓存）。"""
-    key = (left, py, right, read)
+    key = (getattr(reference, "voice", None), left, py, right, read)  # 几段参考音各配各的参照
     if key not in _REF:
         hom = cands[read][0]
         got = reference(left + hom + right)
@@ -466,13 +469,14 @@ _REF_AUDIO = {}
 def _ref_best(scorer, reference, left, right, cands, say):
     """换声母的参照：这一小段照写法 say 配一遍（按文字缓存声音），拿一组写法 cands（{读音: [写法]}）打分，每个读音取最高。"""
     text = left + say + right
-    key = (text, tuple((r, tuple(cs)) for r, cs in cands.items()))
+    who = getattr(reference, "voice", None)
+    key = (who, text, tuple((r, tuple(cs)) for r, cs in cands.items()))
     if key not in _REF:
-        if text not in _REF_AUDIO:
+        if (who, text) not in _REF_AUDIO:
             got = reference(text)
             seg = _crop16(got[0], got[1], 0, len(got[0]) / got[1]) if got is not None else None
-            _REF_AUDIO[text] = seg if seg is not None and len(seg) >= 1600 else None
-        seg, best = _REF_AUDIO[text], None
+            _REF_AUDIO[who, text] = seg if seg is not None and len(seg) >= 1600 else None
+        seg, best = _REF_AUDIO[who, text], None
         if seg is not None:
             flat = [(r, h) for r, hs in cands.items() for h in hs]
             best = {}

@@ -94,7 +94,10 @@ MAX_ECHO = voice.get("takeMaxEcho", 0)
 CANDS = max(1, int(voice.get("candidates", 1)))
 # 难配的句子不死等凑满（voice.json 的 candidatesLate：{"after": 试过几个种子, "want": 有几条就够}，不写就一直凑到 CANDS 条）：
 # 过得了硬关卡的一半左右，凑 4 条平均要 12 个种子，多半花在过关率低的那几句上，后面几条只多一点挑的余地
+# 和 batch 一样不进缓存键：凑了几条都是从过了全部关卡的里面挑，去掉这一项以后，已经配好的照样用
 LATE = voice.get("candidatesLate") if CANDS > 1 else None
+if LATE and not (int(LATE.get("after") or 0) >= 1 and int(LATE.get("want") or 0) >= 1):
+    raise SystemExit(f"音色配置的 candidatesLate 要写 after 和 want（都至少是 1）：{json.dumps(LATE, ensure_ascii=False)}")
 TONES = voice.get("tones", {})
 PACK = voice.get("pack", {})
 BASE_F0, BASE_RATE = PACK.get("baseF0", 0), PACK.get("baseRate", 0)
@@ -265,21 +268,28 @@ POLY_REFS = {}  # 参考音 → poly_ref 的函数（配过的参照记在里面
 
 
 def poly_ref(R):
-    """多音字参照：同一个音色、固定种子，把一小段（换成同音字的写法）配出来。种子固定，每次配出来一样，存在缓存目录里，自动重配那几轮、
-    样片后的预配音和成片不用再配（E08：一轮要配两百来条，7.6 分钟）"""
+    """多音字参照：同一个音色、固定种子，把一小段（换成同音字的写法）配出来。配好的存在缓存目录里，自动重配那几轮、
+    样片后的预配音和成片都用同一份，不用再配（E08：一轮要配两百来条，7.6 分钟）。存下来以后不变；清掉缓存重配的不保证和原来一样：
+    一批配哪几条看当时还缺哪几条，随机数和补齐都跟着变"""
     path = lambda txt: os.path.join(CACHE, "polyref-" + hashlib.sha1(json.dumps([txt, R["sig"], R["text"], TTS_MODEL, args.temperature, args.seed], ensure_ascii=False).encode()).hexdigest() + ".wav")
     cap = lambda n: int(12.5 * (0.5 * n + 2))
     done = {}  # --no-cache 时这一轮自己配过的还是可以用
 
     def keep(txt, y, sr_):
         done[txt] = (y, sr_)
-        f_ = path(txt)
-        sf.write(f_ + ".tmp", y, sr_, format="WAV", subtype="FLOAT")
-        os.replace(f_ + ".tmp", f_)
+        f_, tmp = path(txt), f"{path(txt)}.{os.getpid()}.tmp"  # 带进程号：两个进程同时配同一段，不抢一个临时文件
+        try:
+            sf.write(tmp, y, sr_, format="WAV", subtype="FLOAT")
+            os.replace(tmp, f_)
+        except Exception as e:  # 存不下来（盘满）不影响这一轮：声音已经在 done 里
+            print(f"    多音字参照没存下来（{e}），下次再配一遍")
 
     def have(txt):
         if txt not in done and not args.no_cache and os.path.exists(path(txt)):
-            done[txt] = sf.read(path(txt), dtype="float32")
+            try:
+                done[txt] = sf.read(path(txt), dtype="float32")
+            except Exception:
+                pass  # 文件坏了：当没有，重配一条盖掉
         return done.get(txt)
 
     def gen(txt):
@@ -303,7 +313,7 @@ def poly_ref(R):
                 keep(todo[r.sequence_idx], np.array(r.audio).astype(np.float32), tts.sample_rate)
         except Exception:
             pass
-    gen.prefetch = prefetch
+    gen.prefetch, gen.voice = prefetch, R["sig"]
     return gen
 
 
@@ -569,14 +579,15 @@ def timed(name):
 # 一批的随机数只由「参考音、写法、第几批」定，和这一集别的句子、从哪一条开始要都没关系：同一句同一个种子每次配出来一样，
 # 「种子是确定的，再试也是同样几条」这条（.fail、.postfail、consChecked 都靠它）照旧成立
 BATCH = voice.get("batch") or {}
-if any(int(v) > 1 for v in BATCH.values()) and not hasattr(tts, "batch_generate"):
+if not FAST and any(int(v) > 1 for v in BATCH.values()) and not hasattr(tts, "batch_generate"):
     raise SystemExit(f"音色配置写了 batch（一批配几条），这个配音模型不支持（{TTS_MODEL}）：去掉 batch 再跑")
 _TAKES = OrderedDict()  # (参考音, 写法, 上限, 一批几条, 第几批) → [声音…]，只留最近几批
 TAKES_KEEP = 24
 
 
 def gen_take(said, seed, R, cap, size=1):
-    """照写法 said、种子 seed 配一条，返回（声音, 采样率）。size > 1：把同一批的几个种子一次配出来，后面要到的直接取"""
+    """照写法 said、种子 seed 配一条，返回（声音, 采样率）。size > 1：把同一批的几个种子一次配出来，后面要到的直接取。
+    一批配时库里另有一道长度上限（每个文字 token 6 帧、至少 75 帧，约 6 秒起），比单条的 cap 紧：念得特别慢的那条会被截断，由回转识别、吞字检查换掉"""
     if size <= 1:
         mx.random.seed(seed)
         chunks = list(tts.generate(text=said, ref_audio=R["path"], ref_text=R["text"], lang_code="chinese", temperature=args.temperature, max_tokens=cap))
@@ -620,7 +631,7 @@ def synth_sentence(text, seed0, R, strict=False, tone=None, again=False, last=Tr
     def poly_reject(seed, pb, cand, fallback=None):
         """这条候选的多音字念错了：记下来；同一句念错满 POLY_TRIES 次，把念错的字换成同音字再配。
         fallback：这条是哪一样退路（沙沙声、断句……的 note，没有就是 ""），None 表示是候选循环里只差多音字的那条"""
-        msg = "：多音字 " + "、".join(f"{r['ctx']} 该念 {r['py']}，像 {r['heard']}（" + (f"换声母比 z {r['z']:.2f}，过线 {PGM.Z_OK}" if r.get("z") is not None else f"{r['margin']:+.1f}" + (f"，参照 {r['ref']:+.1f}" if r["ref"] is not None else "")) + "）" for r in pb)
+        msg = "：多音字 " + "、".join(f"{r['ctx']} 该念 {r['py']}，像 {r['heard']}（" + (f"换声母比 z {r['z']:.2f}，过线 {PGM.Z_OK}" if r.get("z") is not None else f"{r['margin']:+.1f}" + (f"，参照 {r['ref']:+.1f}" + (f"、念错的参照 {r['refWrong']:+.1f}" if r.get("refWrong") is not None else "") + f"，过线 {r['line']:+.1f}" if r["ref"] is not None else "")) + "）" for r in pb)
         if fallback is None:
             reject(text, seed, "多音字念错", msg + "，换种子重来")
         else:

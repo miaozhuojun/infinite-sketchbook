@@ -9,7 +9,7 @@ voice.py、qwen_clone.py 里的检查都是真的。
     同一个字不能紧挨着出现两次（认不开），剧本里的句子要避开。
 用法：python fake_voice.py <工作目录> <剧本.json>
   剧本：{"text": 旁白稿, "rules": [{"has": "球只", "say": "我只", "from": 种子下限, "below": 种子上限（都不写就是每个种子都这样）}, {"has": "十", "weak": true}],
-         "voice": {覆盖音色配置}, "args": [qwen_clone.py 另加的参数]}
+         "drop": [一批配时没有声音的种子], "voice": {覆盖音色配置}, "args": [qwen_clone.py 另加的参数]}
   配音输出前缀是 <工作目录>/out/fake；qwen_clone.py 的输出原样打出来，退出码也照传。听错的说法记在 <工作目录>/misheard.json（TTS_MISHEARD），不碰本机那份
 """
 import json
@@ -126,6 +126,19 @@ class FakeTTS:
                 elif "say" in r:
                     said = said.replace(r["has"], r["say"])
         yield Chunk(render(said, weak))
+
+    sample_rate = SR
+
+    def batch_generate(self, texts, **_):
+        """一批几条：第 i 条照「种子 + i」念（剧本按种子写错法），倒着交出来（真的库也不按顺序），"drop" 里的种子一个音都没有、不交"""
+        base = SEED[0]
+        print(f"[桩] 一批 {len(texts)} 条，种子 {base}：{texts[0]}")
+        for i in reversed(range(len(texts))):
+            if base + i in scen.get("drop", []):
+                continue
+            SEED[0] = base + i
+            yield types.SimpleNamespace(audio=next(iter(self.generate(texts[i]))).audio, sample_rate=SR, sequence_idx=i)
+        SEED[0] = base
 
     def extract_speaker_embedding(self, x):
         return np.ones(8, dtype=np.float32)  # 音色都一样

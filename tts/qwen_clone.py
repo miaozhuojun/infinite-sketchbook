@@ -16,7 +16,7 @@ import re
 import sys
 import time
 _T0 = time.time()  # 各阶段耗时从这里算起（载模型也算进去）
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from contextlib import contextmanager
 
 # 按行刷新：输出接到管道或文件时（流水线把它边跑边写进 tts/out/<id>.<说话人>.voice.log），Python 默认攒满 8KB 才写一次，
@@ -92,6 +92,9 @@ if RATE.get("target") and RATE.get("maxDev", 0.10) <= RATE.get("takeTol", 0.08):
 MAX_ECHO = voice.get("takeMaxEcho", 0)
 # 每句候选几条、按语气挑（VOICE_PIPELINE.md 第三步）；--tone「句子=语气」覆盖自动判断（问句→好奇、感叹→兴奋、其余→认真讲）
 CANDS = max(1, int(voice.get("candidates", 1)))
+# 难配的句子不死等凑满（voice.json 的 candidatesLate：{"after": 试过几个种子, "want": 有几条就够}，不写就一直凑到 CANDS 条）：
+# 过得了硬关卡的一半左右，凑 4 条平均要 12 个种子，多半花在过关率低的那几句上，后面几条只多一点挑的余地
+LATE = voice.get("candidatesLate") if CANDS > 1 else None
 TONES = voice.get("tones", {})
 PACK = voice.get("pack", {})
 BASE_F0, BASE_RATE = PACK.get("baseF0", 0), PACK.get("baseRate", 0)
@@ -258,15 +261,49 @@ squashed = lambda rel: [w["text"] for w in rel if len(w["text"]) == 1 and w["end
 asr_text = lambda path: said_text(asr.generate(path, language="Chinese").text)
 
 
+POLY_REFS = {}  # 参考音 → poly_ref 的函数（配过的参照记在里面）
+
+
 def poly_ref(R):
-    """多音字参照：同一个音色、固定种子，把一小段（换成同音字的写法）配出来"""
+    """多音字参照：同一个音色、固定种子，把一小段（换成同音字的写法）配出来。种子固定，每次配出来一样，存在缓存目录里，自动重配那几轮、
+    样片后的预配音和成片不用再配（E08：一轮要配两百来条，7.6 分钟）"""
+    path = lambda txt: os.path.join(CACHE, "polyref-" + hashlib.sha1(json.dumps([txt, R["sig"], R["text"], TTS_MODEL, args.temperature, args.seed], ensure_ascii=False).encode()).hexdigest() + ".wav")
+    cap = lambda n: int(12.5 * (0.5 * n + 2))
+    done = {}  # --no-cache 时这一轮自己配过的还是可以用
+
+    def keep(txt, y, sr_):
+        done[txt] = (y, sr_)
+        f_ = path(txt)
+        sf.write(f_ + ".tmp", y, sr_, format="WAV", subtype="FLOAT")
+        os.replace(f_ + ".tmp", f_)
+
+    def have(txt):
+        if txt not in done and not args.no_cache and os.path.exists(path(txt)):
+            done[txt] = sf.read(path(txt), dtype="float32")
+        return done.get(txt)
+
     def gen(txt):
+        if have(txt) is None:
+            try:
+                mx.random.seed(args.seed)
+                ch = list(tts.generate(text=txt, ref_audio=R["path"], ref_text=R["text"], lang_code="chinese", temperature=args.temperature, max_tokens=cap(len(txt))))
+                keep(txt, np.concatenate([np.array(c.audio) for c in ch]).astype(np.float32), ch[0].sample_rate)
+            except Exception:
+                return None
+        return done[txt]
+
+    def prefetch(texts):
+        """这几段一批配好（配置里开了 batch 才用）。哪条没配出来，上面 gen 要到它时再单独配"""
+        todo = [t for t in dict.fromkeys(texts) if have(t) is None]
+        if len(todo) < 2 or not any(int(v) > 1 for v in BATCH.values()):
+            return
         try:
             mx.random.seed(args.seed)
-            ch = list(tts.generate(text=txt, ref_audio=R["path"], ref_text=R["text"], lang_code="chinese", temperature=args.temperature, max_tokens=int(12.5 * (0.5 * len(txt) + 2))))
-            return np.concatenate([np.array(c.audio) for c in ch]).astype(np.float32), ch[0].sample_rate
+            for r in tts.batch_generate(texts=todo, ref_audio=R["path"], ref_text=R["text"], lang_code="chinese", temperature=args.temperature, max_tokens=cap(max(map(len, todo)))):
+                keep(todo[r.sequence_idx], np.array(r.audio).astype(np.float32), tts.sample_rate)
         except Exception:
-            return None
+            pass
+    gen.prefetch = prefetch
     return gen
 
 
@@ -378,7 +415,7 @@ def poly_bad(audio, sr_, rel, text, R, fresh=False):
                 POLY_LOG.append({"kind": "样片轻查：明显念错，换同音字再配", "text": text, "say": say, "ctx": [r["ctx"] for r in bad], "margin": [r["margin"] for r in bad]})
                 print(f"    样片轻查：多音字 " + "、".join(f"{r['ctx']} 该念 {r['py']}，像 {r['heard']}（{r['margin']:+.1f}）" for r in bad) + f"，换个写法再配：{say}")
         return bad
-    res = PGM.check_sentence(PG, audio, sr_, text, rel, reviewed=REVIEWED, reference=poly_ref(R))
+    res = PGM.check_sentence(PG, audio, sr_, text, rel, reviewed=REVIEWED, reference=POLY_REFS.setdefault(R["sig"], poly_ref(R)))
     if res and res[0].get("unaligned"):
         POLY_LOG.append({"kind": "对不上逐字时间、没查", "text": text})
         POLY_SKIP.add(text)  # 没查成，不算判过：缓存里不记号，下次再试
@@ -525,6 +562,40 @@ def timed(name):
         STAGE_T[name] += time.time() - t_; STAGE_N[name] += 1
 
 
+# 一批配几条（voice.json 的 batch：{"seeds": 逐句一批几个种子, "chunk": 两三句一起配时一批几个}，不写就一条一条配，和原来一样）。
+# 同一句的几个种子放进同一次前向一起算，显卡吃得满：E08 的 52 句，一条 3.8 秒 → 2.1 秒；过得了硬关卡的占比不变（单条 45%，一批配 46%），
+# 音色、起伏也一样。同一个种子和单条配出来的不是同一条（一批共用一个随机数流），缓存键不带一批几条：
+# 过了全部关卡的句子怎么配出来的都能用，换了配置不用重配；「试过、配不出」的记号最多是少试几条。
+# 一批的随机数只由「参考音、写法、第几批」定，和这一集别的句子、从哪一条开始要都没关系：同一句同一个种子每次配出来一样，
+# 「种子是确定的，再试也是同样几条」这条（.fail、.postfail、consChecked 都靠它）照旧成立
+BATCH = voice.get("batch") or {}
+if any(int(v) > 1 for v in BATCH.values()) and not hasattr(tts, "batch_generate"):
+    raise SystemExit(f"音色配置写了 batch（一批配几条），这个配音模型不支持（{TTS_MODEL}）：去掉 batch 再跑")
+_TAKES = OrderedDict()  # (参考音, 写法, 上限, 一批几条, 第几批) → [声音…]，只留最近几批
+TAKES_KEEP = 24
+
+
+def gen_take(said, seed, R, cap, size=1):
+    """照写法 said、种子 seed 配一条，返回（声音, 采样率）。size > 1：把同一批的几个种子一次配出来，后面要到的直接取"""
+    if size <= 1:
+        mx.random.seed(seed)
+        chunks = list(tts.generate(text=said, ref_audio=R["path"], ref_text=R["text"], lang_code="chinese", temperature=args.temperature, max_tokens=cap))
+        return np.concatenate([np.array(c.audio) for c in chunks]).astype(np.float32), chunks[0].sample_rate
+    group, k = divmod(seed - args.seed, size)
+    key = (R["sig"], said, cap, size, group)
+    if key not in _TAKES:
+        mx.random.seed(args.seed + group * size)
+        got = {}
+        for r in tts.batch_generate(texts=[said] * size, ref_audio=R["path"], ref_text=R["text"], lang_code="chinese", temperature=args.temperature, max_tokens=cap):
+            got[r.sequence_idx] = np.array(r.audio).astype(np.float32)
+        # 一上来就收尾、一个音都没有的那条，库里不返回：给一段空的，下面「时长不合理」会把它换掉
+        _TAKES[key] = [got.get(i, np.zeros(1, np.float32)) for i in range(size)]
+        while len(_TAKES) > TAKES_KEEP:
+            _TAKES.popitem(last=False)
+    _TAKES.move_to_end(key)
+    return _TAKES[key][k], tts.sample_rate
+
+
 def synth_sentence(text, seed0, R, strict=False, tone=None, again=False, last=True, fit=None, want=None, tries=None):
     """生成一句：一个个种子试，硬关卡（时长、回转拼音、掉音、掉嗓子、对齐、沙沙声、回声、多音字）都过的留作候选，
     凑够 CANDS 条（或试满 max_tries 次）后，按语气目标和音色接近度打分挑一条（VOICE_PIPELINE.md 第三步）。
@@ -580,8 +651,9 @@ def synth_sentence(text, seed0, R, strict=False, tone=None, again=False, last=Tr
     for attempt in range(tries or args.max_tries):
         if len(cands) >= CANDS or want and len(cands) >= want and any(q[2].get("fit", True) for q in cands):
             break
+        if LATE and fit is None and attempt >= LATE["after"] and len(cands) >= LATE["want"]:
+            break
         seed = seed0 + attempt
-        mx.random.seed(seed)
         # 限制最大生成长度：自回归 TTS 偶尔不收尾、一直念下去（实测一句话生成了约 5 分钟音频）。
         # 12Hz 模型每秒 12.5 个 token，按每字 0.5 秒、另加 2 秒余量封顶
         n_chars = len(re.sub(PUNCT, "", text))
@@ -590,9 +662,8 @@ def synth_sentence(text, seed0, R, strict=False, tone=None, again=False, last=Tr
         if said != text:
             SAID_SUBST.add((text, seed))  # 这条是照同音字的写法配的（念的就是该念的音）
         with timed("生成" + mode):
-            chunks = list(tts.generate(text=said, ref_audio=R["path"], ref_text=R["text"], lang_code="chinese", temperature=args.temperature, max_tokens=cap))
-        audio = np.concatenate([np.array(c.audio) for c in chunks]).astype(np.float32)
-        sr = chunks[0].sample_rate
+            # 样片快配一条过了就用，不凑候选：一批多配的都是白配
+            audio, sr = gen_take(said, seed, R, cap, 1 if FAST else int(BATCH.get("chunk" if fit is not None else "seeds", 1)))
         dur = len(audio) / sr
         if not (0.12 * n_chars <= dur <= 0.45 * n_chars + 1.5):
             reject(text, seed, "时长不合理", f"：{dur:.1f}s 对 {n_chars} 个字不合理（失控或吞句），换种子重来")

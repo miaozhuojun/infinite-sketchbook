@@ -1732,6 +1732,22 @@ print(json.dumps({'pause': zero_dropouts(x, sr, items), 'pauseNoTiming': zero_dr
     const w2 = play('weak2', { text: T, rules: [{ has: '十', weak: true, below: 4 }] });
     record('配音拼好后字偏弱、重配出来的那条还偏弱：从它的下一个种子接着配，配通了照样过（不改成直接失败）',
       w2.status === 0 && (w2.out.match(/拼好后第 2 句有字偏弱/g) || []).length === 2 && w2.out.includes('通过：3 句'), w2.out);
+
+    // 一批配几条（voice.json 的 batch）：同一句的几个种子一次配出来。第 2 句前 9 个种子念错、第 10 个种子没有声音：第二批里第 11 个种子过；
+    // 每一批只配一次（不是每个种子配一批），种子和声音不能对串；配好的句子换了一批的条数照样用缓存
+    // 难配的句子不死等（candidatesLate）：第 2 句第 2–6、9 个种子念错，凑 4 条要到第 12 个种子；写了「试过 8 个有 2 条就够」，第 9 个种子不再试
+    const bt = (n) => ({ text: T, rules: [{ has: '十', say: '四', below: 11 }], drop: [11], voice: { batch: { seeds: n } } });
+    const b8 = play('batch', bt(8)), again = play('batch', bt(4)), b4 = play('batch4', bt(4));
+    const calls = (o) => o.split('\n').filter((l) => l.startsWith('[桩] 一批'));
+    record('配音一批配几条：每批只配一次，种子和声音对得上（没有声音的那条换掉），配好的走缓存',
+      b8.status === 0 && calls(b8.out).filter((l) => l.includes('几十米')).join() === ['[桩] 一批 8 条，种子 2：这根绳子有几十米长。', '[桩] 一批 8 条，种子 10：这根绳子有几十米长。'].join()
+      && /第 2\/3 句（种子 12，/.test(b8.out) && again.status === 0 && calls(again.out).length === 0 && b4.status === 0 && calls(b4.out).some((l) => l.includes('一批 4 条')),
+      b8.out + again.out + b4.out);
+    const lt = (late) => ({ text: T, rules: [{ has: '十', say: '四', below: 7 }, { has: '十', say: '四', from: 9, below: 11 }], voice: { candidates: 4, ...(late ? { candidatesLate: { after: 8, want: 2 } } : {}) } });
+    const l1 = play('late', lt(true)), l0 = play('late0', lt(false));
+    const tried = (o) => (o.match(/种子 \d+ 未通过.*四米/g) || []).length;
+    record('配音难配的句子试过一定条数后够 2 条就不再凑（candidatesLate），不写就照旧凑满',
+      l1.status === 0 && l0.status === 0 && /2 条候选按/.test(l1.out) && !/2 条候选按/.test(l0.out) && tried(l1.out) < tried(l0.out), l1.out + l0.out);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 // ---------- 配音日志边跑边写（compiler/live_log.mjs，流水线的配音几步用它写 tts/out/<id>.<说话人>.voice.log）：子进程还没跑完，
@@ -1756,6 +1772,21 @@ setTimeout(() => { o.write('[卡句] 第 2 句「十」\\n'); e.write('警告：
     r1.status === 3 && !!mid && mid.includes('[卡句] 第 2 句「十」') && !mid.includes('汉字') && seen.includes('警告：一半的行') && seen.includes('汉字')
     && r1.out.includes('汉字') && /^\[错误\] 甲$/m.test(r1.out) && /^\[错误\] 甲$/m.test(body) && body.includes('退出码 3') && body.indexOf('第 1 句') < body.indexOf('# 第 1 轮自动换种子重配') && body.includes('第二轮') && r2.status === 0,
     JSON.stringify({ r1, seen, mid, body }));
+}
+// ---------- 多音字的过线（tts/polyphone_guard.py 的 pass_line，单元检查）：两条参照正中；该念的那条参照碰上高的一次，不能把整句念对的候选都拦掉
+// （e08-reviewer「软件把号码」：念对的实测 +0.8～+1.6、参照 +5.6，念错的参照 −9.7，原来全拦），念错的（−5 以下）照样拦；第二条没有、分不开时退回老规则 ----------
+{
+  const r = spawnSync(PY_QA, ['-c', `
+import sys, json, types
+m, c = types.ModuleType('mlx'), types.ModuleType('mlx.core'); m.core = c
+sys.modules.setdefault('mlx', m); sys.modules.setdefault('mlx.core', c)
+sys.path.insert(0, '../tts')
+from polyphone_guard import pass_line as L
+print(json.dumps({"right": 0.8 >= L(5.6, -9.7), "wrong": -5.2 < L(5.6, -9.7), "bias": -3.4 >= L(-2.7, -21.2) and -21.9 < L(-2.7, -21.2),
+  "none": L(5.6, None) == 5.6 - 2.5, "same": L(2.0, 1.0) == -0.5, "neverStricter": all(L(h, w) <= h - 2.5 for h in (-5, 0, 3, 9) for w in (-20, -3, 0, 5))}))`], { encoding: 'utf8' });
+  let o = null;
+  try { o = JSON.parse(r.stdout.trim().split('\n').at(-1)); } catch { /* 下面按漏掉记 */ }
+  record('多音字过线：两条参照正中，念对的不因参照偏高被拦、念错的照样拦（单元检查）', !!o && Object.keys(o).length === 6 && Object.values(o).every(Boolean), (r.stdout || '') + (r.stderr || ''));
 }
 // ---------- 旁白检查点名回声、沙沙声超标的句子（tts/revoice.py，单元检查）：回声管最长一句，超过上限的每句都重配；
 // 沙沙声管全片中位数，没超不点名（个别句子高也不点），超了只点最高的那几句、够把中位数拉回上限以内（e02-voyager 一句回声 112ms、上限 110，原来只能手写 reseed）----------

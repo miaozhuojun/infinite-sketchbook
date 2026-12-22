@@ -29,6 +29,7 @@ E01 先后踩过的坑，都是同一个原因的不同表现——按句生成�
 - **硬关卡**（不过就丢）：读音（回转拼音）、吞字、掉嗓子、沙沙声、回声、音色（和声音包质心）。
 - **打分挑一条**：语气目标的贴合度 + 和整集音色的接近度。语气靠「挑」而不是换参考音，音色就不会变。
 - 候选都不过：再配一轮；还不行就报出这一句（多半要改写）。
+- **难配的句子不等凑满**（`candidatesLate`，不写就一直凑到 `candidates` 条）：试过 `after` 个种子、已有 `want` 条过关，就从这几条里挑。
 
 ## 四、拼接和后处理（固定，不靠运气）
 - 每句**基础响度**统一到同一目标：只调整句增益，句内的轻重起伏保留。
@@ -131,6 +132,14 @@ E01 先后踩过的坑，都是同一个原因的不同表现——按句生成�
 
 ## 七、效率
 句子缓存照旧；每句 4 条候选时一集约 15–20 分钟；声音包不变时，改稿只重配改过的句子。
+- **一批配几条**（`batch`，不写就一条一条配）（2026-12-22，e08-reviewer）：同一句的几个种子放进同一次前向一起算（`gen_take`），`seeds` 是逐句一批几条，`chunk` 是两三句一起配时一批几条。音色、参考音、温度、语速目标都不变。
+  - 同一时刻交替量：一条 2.9 秒，一批 4 条每条 1.94 秒，一批 8 条每条 1.58 秒；过硬关卡的占比 45% 和 42%，差不多。8 条更快但凑够候选以后多配的都浪费，整跑下来不如 4 条。
+  - 10 句新旧交替整跑：6.6 分 → 5.5 分（少 17%，运气成分大）。整集新旧没有在同样的机器负载下比过，不写省了多少。
+  - 盲听 6 段：新流程赢 4、旧流程赢 1、1 段差不多。
+  - 同一个种子一批配和单条配出来的不是同一条；缓存键不带一批几条，过了全部关卡的句子怎么配出来的都能用。样片快配（`--fast`）一条过了就用，不走一批。
+  - 试过不用的：参考音加快 15%（慢的退稿少了、快的多了，没省）、按停顿修正语速（约省 8%）、降温度、改重复惩罚（没帮助）。
+- **多音字参照存盘**（2026-12-22）：配好的参照存成缓存目录里的 `polyref-*.wav`（一条约 180KB，不自动清），重配几轮和下一次跑都不用再配；开了 `batch` 时换声母、换声调那几组参照一批配出来（原来一轮配两百来条，7.6 分钟）。
+- **多音字按两条参照的正中过线**（`polyphone_guard.py` 的 `pass_line`，2026-12-22）：原来只配该念的读音一条参照，参照碰上念得特别清楚的那次，整句念对的候选全被拦。现在念错的读音也配一条，过了正中就算念对。校准样本念对、念错各 50 条：念对的误拦 4 → 3 条，念错的漏过都是 1 条。正中不低过「该念的参照 − 6」（`REF_FAR`），明显念错的一律不过。同一处的两条换着当参照交叉量（没有这道下限时漏 13/100、旧规则 9/100），加上下限漏 11/100，误拦都是 2/100：比旧规则略松，漏的由成片旁白检查和审听兜底。没有同音字、靠换声母声调判的读音（「当晚」「发布会」）不走这条；换种子救不了的，改说法。
 - **载模型慢在 transformers 扫自己的源文件，不在权重**（2026-12-10）：transformers 一载入就把自己 2800 多个源文件挨个读一遍拼懒加载表，本机每打开一个文件杀毒软件都要扫约 80 毫秒，一个进程光这一步 6 分钟（载 Qwen3-ASR 366 秒，读权重不到 1 秒）。配音、旁白检查各一个进程，每轮都要重扫。`fast_import.py` 把扫出来的表存进虚拟环境的 `transformers-import-cache/`，transformers 的文件没变就直接读；`qwen_clone.py`、`speech_check.py` 在载入 mlx_audio 之前 import 它。剩下的载入约 2.5 分钟：Python 自己的导入（numpy、scipy、mlx_audio，每个文件也要被扫）一分半，mlx_audio 的 `codec`、`stt.models` 一载就把十几种模型全导进来，这部分没动。E09 句子全走缓存的复现：原来 733 秒；改后第一次 427 秒（补写 `.nochunk` 那一次），之后 279 秒。
 - 拼好后的重配（吞字、音色一致）只收全部硬关卡都过的候选，没有就留原来那条；不会为了「更像」收一条有沙沙声的（那样下次跑缓存检查又会把它扔掉重配，一来一回每次多三分钟，E01 v17 实测）。
 - 音色一致重配过的句子在缓存里记 `consChecked`，以后不再重配：种子是确定的，再试也是同样几条。
@@ -161,7 +170,7 @@ E01 先后踩过的坑，都是同一个原因的不同表现——按句生成�
 | 声音包 | `build_voice.py <目录>`：切段、逐段 WPE 去混响（`dereverb.py`）、按 `packSelect`（音色 ≥0.975、回声 ≤90ms、噪声 ≤0.08、起伏 ≥8 半音、孩子音高 ≥280Hz、每句话只要一段）挑片段，统一响度后 DeepFilterNet3 去噪 → `main.wav` + `pack.json` |
 | 校准 | `calibrate_voice.py <目录>`：配校准稿、量基准、写试听 `calib.wav`；用户认可后加 `--apply`，`voice.json` 的 `ref`、`pack`（baseF0、baseRate、ltas）就换成这个声音包 |
 | 语气 | 分镜 `narration.tone`「整句: 语气」；语气目标在 `voice.json` 的 `tones` |
-| 候选和关卡 | `voice.json`：`candidates`、`takeMaxFlat`、`takeMaxEcho`、`takeMinConsistency`、`pitchFloorHz`、`maxTries`、`extraRounds`、`splitStuck`（卡句拆两半，默认不拆）、`consistencyRounds`（音色一致重配试几轮，默认 1）、`rate.shortChars` / `rate.shortSlack`（短句按时长区间量语速，默认 10 个字、0.04 秒） |
+| 候选和关卡 | `voice.json`：`candidates`、`candidatesLate`（`after`、`want`）、`batch`（`seeds`、`chunk`）、`takeMaxFlat`、`takeMaxEcho`、`takeMinConsistency`、`pitchFloorHz`、`maxTries`、`extraRounds`、`splitStuck`（卡句拆两半，默认不拆）、`consistencyRounds`（音色一致重配试几轮，默认 1）、`rate.shortChars` / `rate.shortSlack`（短句按时长区间量语速，默认 10 个字、0.04 秒） |
 | 沿用的检查结论 | 配音缓存里每句的 `.checked`（`.checked.fast`）、`<输出前缀>.asmcheck.json`、旁白检查的 `engine/build/speech_check.cache.json`；检查程序、配置、声音任何一样变了自动重算；配音加 `--no-cache` 全部重查，旁白检查删掉那个文件就全部重算 |
 | 后处理 | `voice.json`：`sentenceLevelDb`（每句基础响度）、`spectralMatchDb`（频谱对齐上限） |
 | 成片检查 | `speech_check.py`，阈值在 `voice.json`：`minSimilarity`、`minConsistency`、`maxEcho`、`maxLevelSpreadDb`、`maxFlatMedian`、`minBak`、`sameSpeaker`；逐句回转的级别在风格规范 `gates` 的 `speech.lineAsr` |

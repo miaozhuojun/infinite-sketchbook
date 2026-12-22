@@ -9,7 +9,7 @@ voice.py、qwen_clone.py 里的检查都是真的。
     同一个字不能紧挨着出现两次（认不开），剧本里的句子要避开。
 用法：python fake_voice.py <工作目录> <剧本.json>
   剧本：{"text": 旁白稿, "rules": [{"has": "球只", "say": "我只", "from": 种子下限, "below": 种子上限（都不写就是每个种子都这样）}, {"has": "十", "weak": true}],
-         "voice": {覆盖音色配置}, "args": [qwen_clone.py 另加的参数]}
+         "drop": [一批配时没有声音的种子], "refs": [多音字参照要配的几段（写了就开多音字围栏，判断换成桩：每句都要这几段参照、都算念对）], "voice": {覆盖音色配置}, "args": [qwen_clone.py 另加的参数]}
   配音输出前缀是 <工作目录>/out/fake；qwen_clone.py 的输出原样打出来，退出码也照传。听错的说法记在 <工作目录>/misheard.json（TTS_MISHEARD），不碰本机那份
 """
 import json
@@ -38,7 +38,8 @@ def freq(ch):
     return FREQ[ch]
 
 
-for ch in scen["text"] + "".join(r.get("say", "") for r in scen.get("rules", [])) + "参考音":
+# 有参照的剧本先给「参考音」和参照的字分频率：换了稿子，参考音和存盘的参照听起来还得一样
+for ch in ("参考音" + "".join(scen["refs"]) if "refs" in scen else "") + scen["text"] + "".join(r.get("say", "") for r in scen.get("rules", [])) + "参考音":
     if ch not in PUNCT:
         freq(ch)
 for s in [scen["text"]] + [r.get("say", "") for r in scen.get("rules", [])]:
@@ -118,6 +119,8 @@ class Chunk:
 
 class FakeTTS:
     def generate(self, text, **_):
+        if text in scen.get("refs", []) and not self.batching:
+            print(f"[桩] 单配一条参照：{text}")
         said, weak = text, set()
         for r in scen.get("rules", []):
             if r["has"] in said and r.get("from", 0) <= SEED[0] < r.get("below", 1 << 30):
@@ -126,6 +129,19 @@ class FakeTTS:
                 elif "say" in r:
                     said = said.replace(r["has"], r["say"])
         yield Chunk(render(said, weak))
+
+    sample_rate, batching = SR, False
+
+    def batch_generate(self, texts, **_):
+        """一批几条：第 i 条照「种子 + i」念（剧本按种子写错法），倒着交出来（真的库也不按顺序），"drop" 里的种子一个音都没有、不交"""
+        base, self.batching = SEED[0], True
+        print(f"[桩] 一批 {len(texts)} 条，种子 {base}：{texts[0]}")
+        for i in reversed(range(len(texts))):
+            if base + i in scen.get("drop", []):
+                continue
+            SEED[0] = base + i
+            yield types.SimpleNamespace(audio=next(iter(self.generate(texts[i]))).audio, sample_rate=SR, sequence_idx=i)
+        SEED[0], self.batching = base, False
 
     def extract_speaker_embedding(self, x):
         return np.ones(8, dtype=np.float32)  # 音色都一样
@@ -181,4 +197,16 @@ voice = {"ref": str(work / "ref.wav"), "real": [str(work / "ref.wav")], "minSimi
 os.environ["TTS_MISHEARD"] = str(work / "misheard.json")
 sys.path.insert(0, str(TTS))
 sys.argv = [str(TTS / "qwen_clone.py"), scen["text"], str(work / "out" / "fake"), "--voice", str(work / "voice.json"), *scen.get("args", [])]
+if "refs" in scen:
+    import polyphone_guard as G
+
+    def judge(scorer, x, sr, text, words, offset=0.0, reviewed=None, reference=None):
+        reference.prefetch(scen["refs"])
+        got = [reference(t) for t in scen["refs"]]
+        assert all(g is not None and [c for c, _, _ in decode(*g)] == list(t) for g, t in zip(got, scen["refs"])), "参照和要的那一段对串了"
+        return []
+
+    G.check_sentence, G.targets, G.unchecked, G.apply_readings = judge, lambda t: [t], lambda t: [], lambda *_: None
+    (work / "readings.json").write_text(json.dumps({"readings": {}, "reviewed": ["桩"]}), encoding="utf-8")
+    sys.argv += ["--readings", str(work / "readings.json")]
 runpy.run_path(str(TTS / "qwen_clone.py"), run_name="__main__")

@@ -1260,6 +1260,29 @@ expectBeats('写稿自查：回描这句刚画的东西（重复，不是指回�
   const a0 = p.actions.find((a) => a.type !== 'retrace' && a.type !== 'strike');
   p.actions.push({ id: '_rt', type: 'retrace', at: a0.at, target: a0.id });
 }, validate, /_rt：回描「[^」]+」.*就是这句画的/, { advice: true });
+// 别家平台、产品的名字（script.names）：旁白、字幕、画面、片尾卡都要查到；
+// 字母的名字不分大小写、按整个词认；素材出处（media）不上片尾卡，不查；没配名单就不查
+{
+  const { scriptIssues } = await import('../compiler/script_checks.mjs');
+  const base = JSON.parse(fs.readFileSync('style/style.json', 'utf8')), st = { ...base, names: { words: ['甲乙问', 'Kimio', 'Foo'] } };
+  const at = (b, s = st) => scriptIssues({ kind: 'episode', narration: { script: '' }, phrases: [], ...b }, s).filter((x) => x.gate === 'script.names').map((x) => x.where);
+  const P = (p) => ({ phrases: [{ text: '一句话', ...p }] });
+  const hit = { text: at(P({ text: '拿甲乙问试一下' })), cap: at(P({ caption: '拿 foo3 试一下' })), draw: at(P({ actions: [{ id: 'q', type: 'text', text: '甲乙问: 15万块' }] })),
+    chapter: at(P({ chapter: '甲乙问' })), rest: at({ narration: { script: '一句话。用甲乙问。' }, phrases: [{ text: '一句话' }] }), label: at({ narration: { voices: { a: { label: 'Foo' } } } }), end: at({ endCard: { lines: ['见 FOO'] } }), cite: at({ facts: [{ cite: 'Foo Team. 2026' }] }) };
+  const miss = [at(P({ text: '甲问乙', caption: 'food 和 Kimi', actions: [{ id: 'Foo', type: 'line', target: 'Foo' }] })), at({ facts: [{ media: 'x.jpg', cite: 'Foo' }] }),
+    at({ endCard: false, facts: [{ cite: 'Foo' }] }), at(P({ text: '甲乙问' }), { ...base, names: { words: [] } }), at(P({ text: '甲乙问' }), { ...base, names: { words: ['', ' '] } })];
+  record('片里出现别家平台、产品的名字：旁白、字幕、画面、章节、片尾卡都拦，不误伤（元素 id、别的词、不上画面的出处）',
+    Object.values(hit).every((h) => h.length === 1) && miss.every((m) => m.length === 0), JSON.stringify({ hit, miss }));
+  // 走一遍真的校验：名单写在私有配置里就拦（是错误、不是建议），这一期分镜自己写的 style.names 清不掉它
+  const prof = path.resolve('build/_selftest.profile.json');
+  fs.mkdirSync('build', { recursive: true });
+  fs.writeFileSync(prof, JSON.stringify({ names: { words: ['甲乙问'] } }));
+  const b = structuredClone(beatsSrc); b.id = '_selftest'; b.style = { ...(b.style ?? {}), names: { words: [] } }; b.endCard = { lines: ['拿甲乙问试一下'] };
+  fs.writeFileSync('data/_selftest.beats.json', JSON.stringify(b));
+  const r = spawnSync('node', ['compiler/validate.mjs', 'data/_selftest.beats.json'], { encoding: 'utf8', env: { ...process.env, SKETCH_PROFILE: prof } }), out = (r.stdout || '') + (r.stderr || '');
+  record('别家名字的名单：真的校验里判错误，分镜自己的 style 清不掉', r.status !== 0 && /\[错误\].*「甲乙问」/.test(out), out);
+  fs.rmSync('data/_selftest.beats.json', { force: true }); fs.rmSync(prof, { force: true });
+}
 // 父子对话（script.dad，只给建议）：孩子连说太多句没有爸爸（E07 样片 v6）；爸爸老用同一个垫话开头（E04「合着」13 次）
 expectBeats('写稿自查：孩子连说太多句，爸爸不捧哏', (b) => {
   b.style = { narrative: { [b.kind]: { dadEvery: 2 } } };

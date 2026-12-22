@@ -149,7 +149,10 @@ export function scriptIssues(beats, style) {
   const names = nameFinder(style.names?.words);
   if (names) {
     const see = (where, t) => { const hit = names(t); if (hit.length) add('script.names', where, `有别家平台或产品的名字「${hit.join('」「')}」（${String(t).trim().slice(0, 24)}）：平台可能当第三方标识限流。换成说得清的泛称（「一个真的 AI 模型」「一家短视频平台」），出处记在 facts.source，不上画面`); };
-    if (!beats.phrases?.length) see('narration.script', script);
+    // 旁白稿里可以有不属于任何一句分镜的话（compile.mjs 按顺序往后找），配音照念：整篇都查，分镜里已经点名的不重复报
+    const inPhrases = new Set((beats.phrases ?? []).flatMap((p) => names(p.text)));
+    sents.forEach((s, k) => { if (names(s).some((w) => !inPhrases.has(w))) see(`narration.script ${quote(k)}`, s); });
+    Object.entries(beats.narration?.voices ?? {}).forEach(([k, v]) => see(`narration.voices.${k}.label`, v?.label)); // 对话字幕开口时带的称呼
     (beats.phrases ?? []).forEach((p, i) => {
       see(`phrases[${i}].text`, p.text);
       if (names(p.caption).join() !== names(p.text).join()) see(`phrases[${i}].caption`, p.caption);
@@ -157,7 +160,7 @@ export function scriptIssues(beats, style) {
       (p.actions ?? []).forEach((a) => see(`phrases[${i}] 画面「${a.id ?? a.type}」`, drawnStrings(a).join(' ')));
     });
     if (beats.endCard !== false) {
-      see('endCard', [beats.endCard?.title, ...(beats.endCard?.lines ?? [])].filter(Boolean).join(' '));
+      see('endCard', [beats.endCard?.title, ...[beats.endCard?.lines ?? []].flat()].filter(Boolean).join(' '));
       (beats.facts ?? []).forEach((f, i) => { if (f.media === undefined) see(`facts[${i}].cite（会列在片尾卡上）`, [f.cite].flat().filter(Boolean).join(' ')); });
     }
   }
@@ -241,10 +244,11 @@ export function scriptIssues(beats, style) {
 }
 
 // 名单 → 查一段文字里有哪几个。字母的名字不分大小写、要是完整的一个词（Qwen3 算，「Kimio」不算「Kimi」）；中文照原样找
-export function nameFinder(words) {
-  if (!words?.length) return null;
+export function nameFinder(list) {
+  const words = [list ?? []].flat().map((w) => String(w).trim()).filter(Boolean); // 名单写错格式（一个字符串、空串、数字）也不崩、不乱报
+  if (!words.length) return null;
   const re = words.map((w) => [w, /^[\x20-\x7e]+$/.test(w) ? new RegExp(`(?<![A-Za-z])${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z])`, 'i') : null]);
-  return (t) => (t ? re.filter(([w, r]) => (r ? r.test(t) : String(t).includes(w))).map(([w]) => w) : []);
+  return (t) => (t ? re.filter(([w, r]) => (r ? r.test(String(t)) : String(t).includes(w))).map(([w]) => w) : []);
 }
 
 // 「儿」自己念一个音节的词，不是儿化

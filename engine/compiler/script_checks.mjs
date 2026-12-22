@@ -9,6 +9,7 @@
 //   facts[].from（kind: example 的示意数值）：{ "4": "天黑最要紧，给它4", … }——每个数在旁白里交代它从哪来的那半句；
 //   brief.payoff（可选）：片中回收开场小故事的那半句，回收句和开场没有共用三个字以上时写。
 // 另有三条不用写字段：回描是不是重复（script.retrace），配音风险（script.tts）：很短的问句，和含有以前被听错过的字的句子（tts/misheard.json），
+// 别家的名字（script.names）：片子里念到、写到别的内容平台、应用、AI 产品的名字。名单在 style.names.words（私有配置里配，不配不查）。
 // 儿化（script.erhua）：旁白里的「哪儿」「一点儿」配不出来。
 import fs from 'node:fs';
 import { strip } from './validate.mjs';
@@ -142,6 +143,25 @@ export function scriptIssues(beats, style) {
     const n = strip(s).length;
     if (/[？?]$/.test(s.trim()) && n <= SHORT_Q) add('script.tts', `narration.script ${quote(k)}`, `只有 ${n} 个字的问句：配音容易念含糊、句末掉下去，回转识别也容易听错（E03「那，拧哪个？」听成「那您哪个」）。把问的东西说全（「那该拧哪一个旋钮？」），或者定稿前单听这一句`);
   });
+  // 5a. 别家平台、产品的名字（script.names）：有的内容平台把「第三方平台名称、代号、LOGO、水印」
+  //     算违规风险，可能限流。发布前才发现就得重配音、重渲染，所以写稿时就拦。
+  //     查观众看得到、听得到的全部文字：旁白稿、每句旁白和字幕、画面上的字、章节名、片尾卡（附言，和 facts 里会列上去的 cite）
+  const names = nameFinder(style.names?.words);
+  if (names) {
+    const see = (where, t) => { const hit = names(t); if (hit.length) add('script.names', where, `有别家平台或产品的名字「${hit.join('」「')}」（${String(t).trim().slice(0, 24)}）：平台可能当第三方标识限流。换成说得清的泛称（「一个真的 AI 模型」「一家短视频平台」），出处记在 facts.source，不上画面`); };
+    if (!beats.phrases?.length) see('narration.script', script);
+    (beats.phrases ?? []).forEach((p, i) => {
+      see(`phrases[${i}].text`, p.text);
+      if (names(p.caption).join() !== names(p.text).join()) see(`phrases[${i}].caption`, p.caption);
+      see(`phrases[${i}].chapter`, typeof p.chapter === 'string' ? p.chapter : p.chapter?.title);
+      (p.actions ?? []).forEach((a) => see(`phrases[${i}] 画面「${a.id ?? a.type}」`, drawnStrings(a).join(' ')));
+    });
+    if (beats.endCard !== false) {
+      see('endCard', [beats.endCard?.title, ...(beats.endCard?.lines ?? [])].filter(Boolean).join(' '));
+      (beats.facts ?? []).forEach((f, i) => { if (f.media === undefined) see(`facts[${i}].cite（会列在片尾卡上）`, [f.cite].flat().filter(Boolean).join(' ')); });
+    }
+  }
+
   // 5b. 儿化（script.erhua）：配音把「儿」吞掉或拖成一个字，回转识别写成没有「儿」的说法，换多少种子都对不上
   //     （E04 精配两句各试满 30 个种子；E08 成片精配「乘到哪儿，就写在哪儿」两句又各试满 30 个，主讲配音多跑了一个多小时）。
   //     「儿」自己是一个音节的词（儿子、女儿、婴儿……）不算
@@ -218,6 +238,13 @@ export function scriptIssues(beats, style) {
       add('script.dad', `phrases[${idx.join(',')}]`, `爸爸 ${idx.length} 句都以「${w}」开头（上限 ${OPEN} 次）：开头换着用，多数句子不垫话直接说，口头禅留给真正的点睛处（E04「合着」13 次）；「那它怎么……」这类接话问句不算`);
   }
   return issues;
+}
+
+// 名单 → 查一段文字里有哪几个。字母的名字不分大小写、要是完整的一个词（Qwen3 算，「Kimio」不算「Kimi」）；中文照原样找
+export function nameFinder(words) {
+  if (!words?.length) return null;
+  const re = words.map((w) => [w, /^[\x20-\x7e]+$/.test(w) ? new RegExp(`(?<![A-Za-z])${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z])`, 'i') : null]);
+  return (t) => (t ? re.filter(([w, r]) => (r ? r.test(t) : String(t).includes(w))).map(([w]) => w) : []);
 }
 
 // 「儿」自己念一个音节的词，不是儿化

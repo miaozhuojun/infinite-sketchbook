@@ -16,8 +16,8 @@ import { loadClip, mediaOf, mediaFactIssues } from './clips.mjs';
 const ENGINE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PROJECT = path.resolve(ENGINE, '../..');
 // 生效的风格 = 默认 style/style.json < 本机私有创作配置 style/profile.local.json（不进仓库）< 这一期分镜的 style。
-// 每期分镜可以加颜色、换字号阶梯、调节奏参数，但不能改关卡级别、画幅、平台界面和章节规格（那是机械约束和平台规格）
-const PROTECTED = new Set(['gates', 'targets', 'platformUI', 'chapters', 'publish']);
+// 每期分镜可以加颜色、换字号阶梯、调节奏参数，但不能改关卡级别、画幅、平台界面、章节规格和别家名字的名单（那是机械约束和平台规格）
+const PROTECTED = new Set(['gates', 'targets', 'platformUI', 'chapters', 'publish', 'names']);
 const isObj = (x) => x && typeof x === 'object' && !Array.isArray(x);
 const merge = (a, b) => { const o = { ...a }; for (const [k, v] of Object.entries(b || {})) o[k] = isObj(v) && isObj(a?.[k]) ? merge(a[k], v) : v; return o; };
 export const loadStyle = (beats) => {

@@ -1234,6 +1234,53 @@ if (Number.isFinite(MAX_TEXTS)) for (let i = 0; i < phrases.length; ) {
   i = j + 1;
 }
 
+// 字多画少（narrative.drawShare）、照念旁白的字（narrative.echo）：用户 2026-12-22 看 e08-reviewer 样片 v2（笔下 85% 的墨是字、26 段字照抄旁白）：
+// 「书写文字过多，画图太少……没必要旁白说一遍再书写一遍」，同一类问题第三次（E06「能画就别说」、e06-damp「画太满」）。
+// 墨按笔画长度算，复用件、回描不算（铅笔没画新的）；文字动作里的汉字笔画是字（数字、符号不算，数本来就该写），其余（图形、组件、图标、划线、圈）是画。
+// 组件自己带的标签（量表、灯的名字）算在画里：那是组件的一部分，不单独拆。
+{
+  const han = (t) => String(t ?? '').replace(/[^\u4e00-\u9fff]/g, '');
+  const longestShared = (a, b) => { // 最长公共连续子串的长度
+    let best = 0; const m = new Array(b.length + 1).fill(0);
+    for (let i = 1; i <= a.length; i++) { let prev = 0; for (let j = 1; j <= b.length; j++) { const t = m[j]; m[j] = a[i - 1] === b[j - 1] ? prev + 1 : 0; if (m[j] > best) best = m[j]; prev = t; } }
+    return best;
+  };
+  if (Number.isFinite(NR.maxTextInk) || Number.isFinite(NR.maxSectionTextInk)) {
+    const ink = phrases.map(() => ({ text: 0, draw: 0 }));
+    for (const s of strokes) {
+      const pi = phraseOf.get(s.action);
+      if (s.copied || pi === undefined) continue;
+      const type = actionsById.get(s.action)?.type;
+      if (type === 'retrace') continue; // 回描是把画过的再描一遍，不是新墨（回描一段字也不能拿来冲淡字的比例）
+      const isText = type === 'text';
+      if (isText && s.kind !== 'glyph') continue; // 数字、字母、符号（单线字）不算：字只留数，数本来就该写
+      ink[pi][isText ? 'text' : 'draw'] += s.len ?? 0;
+    }
+    const share = (l) => { const t = l.reduce((x, r) => x + r.text, 0), d = l.reduce((x, r) => x + r.draw, 0); return t + d > 0 ? t / (t + d) : 0; };
+    const pct = (x) => `${Math.round(x * 100)}%`;
+    const fix = '名词画出来（图标 icon、组件、几笔简笔画），字只留数、短标签和对方的原话；旁白说过的不再写一遍';
+    if (Number.isFinite(NR.maxTextInk) && share(ink) > NR.maxTextInk) flag('narrative.drawShare', `全片笔下 ${pct(share(ink))} 的墨是字（上限 ${pct(NR.maxTextInk)}）：${fix}`);
+    if (Number.isFinite(NR.maxSectionTextInk)) {
+      const starts = phrases.map((p, pi) => pi).filter((pi) => pi === 0 || phrases[pi].chapter || phrases[pi].block);
+      if (starts.length > 1) starts.forEach((i, k) => { // 只有一节时就是全片，上面那条已经报了
+        const j = (starts[k + 1] ?? phrases.length) - 1, sh = share(ink.slice(i, j + 1));
+        if (j - i + 1 >= (NR.sectionMinPhrases ?? 1) && sh > NR.maxSectionTextInk)
+          flag('narrative.drawShare', `${report.phrases[i].at}s 起「${phrases[i].text.slice(0, 12)}」这一节 ${j - i + 1} 句，笔下 ${pct(sh)} 的墨是字（上限 ${pct(NR.maxSectionTextInk)}）：${fix}`);
+      });
+    }
+  }
+  if (Number.isFinite(NR.maxEcho)) {
+    const echoes = [], counted = new Set(); // 接写（after）接成的一串算一段，照念只记一次
+    phrases.forEach((p, pi) => p.actions.forEach((a) => {
+      // 引号开头的是对方的原话，照引不算照念（只看第一个字：「他说『……』」这种照样算）
+      if (a.type !== 'text' || a.copyOf !== undefined || counted.has(headOf(a).id) || /^\s*["「“『]/.test(String(a.text))) return;
+      const w = han(a.text), n = longestShared(w, han(p.text));
+      if (n >= (NR.echoMin ?? 4) && n >= w.length * (NR.echoShare ?? 0.5)) counted.add(headOf(a).id), echoes.push(`${report.phrases[pi].at}s「${String(a.text).trim()}」`);
+    }));
+    if (echoes.length > NR.maxEcho) flag('narrative.echo', `${echoes.length} 段字照念旁白（上限 ${NR.maxEcho}）：${echoes.slice(0, 10).join('、')}${echoes.length > 10 ? ' 等' : ''}。旁白已经说了，画面就画它（图标、组件、简笔画），或只留数和两三个字的标签`);
+  }
+}
+
 // 字幕：说完后若这句的画面还在画，字幕停留到画完（不晚于下一句字幕出现），避免画面和字幕脱节
 // 一屏最多几行（画幅的 sub.maxLines，没写就不限）：超了就在标点处拆成几张，各在这一段开口时出现。
 // 手机竖着刷到横版时字幕要大（64 号），两行会压进播放器底部的进度条，所以横版一屏只放一行（用户 2026-11-05 定各平台统一发横版）
